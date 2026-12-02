@@ -52,6 +52,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -197,6 +198,24 @@ type Shape struct {
 	// credentials scope their validity to Life, capped at the credential
 	// maximum; zero uses the backend's default.
 	Life time.Duration
+	// Image is an operator-declared per-run OCI image override populated
+	// exclusively from a leased environment's environment_def.sandbox_image
+	//. Repository files, task fields, and grant with: arguments
+	// must never set it. Empty falls back to the backend's deployment-wide
+	// image.
+	Image string
+	// ToolVolumes are operator-declared read-only host mounts populated
+	// exclusively from a leased environment's environment_def.tool_volumes
+	//. They are always mounted read-only (:ro) on backends that
+	// support them and refused clearly on backends that do not.
+	ToolVolumes []ToolVolume
+}
+
+// ToolVolume is one operator-declared read-only host path mounted into a
+// container sandbox for a leased environment.
+type ToolVolume struct {
+	Source string `json:"source" yaml:"source"`
+	Target string `json:"target" yaml:"target"`
 }
 
 // SandboxClass is Shape.Class: which kind of work a sandbox is built for.
@@ -215,7 +234,23 @@ const (
 
 // IsZero reports whether a shape asks for nothing in particular, which is
 // what a task with no override at all produces.
-func (s Shape) IsZero() bool { return s.SizeIsZero() && s.NetworkAccess == "" }
+func (s Shape) IsZero() bool {
+	return s.SizeIsZero() && s.NetworkAccess == "" && s.Image == "" && len(s.ToolVolumes) == 0
+}
+
+// Equal reports whether s and other specify identical sandbox parameters.
+func (s Shape) Equal(other Shape) bool {
+	return s.CPUs == other.CPUs &&
+		s.MemoryMB == other.MemoryMB &&
+		s.DiskGB == other.DiskGB &&
+		s.NetworkAccess == other.NetworkAccess &&
+		s.OperatorEnv == other.OperatorEnv &&
+		s.GrainSource == other.GrainSource &&
+		s.Class == other.Class &&
+		s.Life == other.Life &&
+		s.Image == other.Image &&
+		slices.Equal(s.ToolVolumes, other.ToolVolumes)
+}
 
 // SizeIsZero reports whether a shape asks for no particular *size*,
 // saying nothing about the network -- IsZero's older reading, kept
@@ -247,6 +282,12 @@ func (s Shape) orDefault(def Shape) Shape {
 	if s.Life == 0 {
 		s.Life = def.Life
 	}
+	if s.Image == "" {
+		s.Image = def.Image
+	}
+	if len(s.ToolVolumes) == 0 && len(def.ToolVolumes) > 0 {
+		s.ToolVolumes = slices.Clone(def.ToolVolumes)
+	}
 	return s
 }
 
@@ -265,6 +306,12 @@ func (s Shape) AtLeast(def Shape) Shape {
 		s.NetworkAccess = def.NetworkAccess
 	}
 	s.Life = max(s.Life, def.Life)
+	if s.Image == "" {
+		s.Image = def.Image
+	}
+	if len(s.ToolVolumes) == 0 && len(def.ToolVolumes) > 0 {
+		s.ToolVolumes = slices.Clone(def.ToolVolumes)
+	}
 	return s
 }
 
@@ -1280,6 +1327,9 @@ func (h *HostSandboxes) Shapeless() bool { return true }
 // setting is that a job said to reach nothing reaches nothing -- so it
 // fails here instead, naming the backend as the reason.
 func (h *HostSandboxes) Acquire(ctx context.Context, name string, shape Shape) (Sandbox, error) {
+	if err := unsupportedToolOverridesError(name, "host-directory", shape); err != nil {
+		return nil, err
+	}
 	if shape.NetworkAccess == model.NetworkNone {
 		return nil, fmt.Errorf("orchestrator: sandbox %q asks for no network access, and a host-directory "+
 			"sandbox has no network of its own to withhold -- it runs on this host, with this host's own "+

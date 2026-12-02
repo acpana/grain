@@ -547,11 +547,14 @@ func (k *K8sSandboxes) markBuilding(pod string) func() {
 // the wreckage of a failed Acquire, and neither is a filesystem this run
 // should start from.
 func (k *K8sSandboxes) Acquire(ctx context.Context, sandbox string, shape Shape) (Sandbox, error) {
+	resolved := shape.orDefault(k.defaultShape())
+	if err := unsupportedToolOverridesError(sandbox, "Kubernetes pod", resolved); err != nil {
+		return nil, err
+	}
 	name, err := k.PodNameFor(sandbox)
 	if err != nil {
 		return nil, err
 	}
-	resolved := shape.orDefault(k.defaultShape())
 	if err := k.checkNetwork(sandbox, resolved); err != nil {
 		return nil, err
 	}

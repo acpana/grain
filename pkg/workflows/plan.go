@@ -108,12 +108,19 @@ type Request struct {
 	DeployedImages []string `json:"-"`
 	// SandboxImage is the container or VM guest image this deployment runs
 	// sandbox jobs in right now -- the stock guest or k8s-sandbox image, or
-	// the custom image configured in Settings. Filled by Service from the
-	// deployment's live sandbox configuration, never from JSON, and folded
-	// into a sandbox job's fingerprint in its digest-canonical form so a
-	// daemon upgrade that leaves the sandbox image unchanged keeps the job
-	// cache intact.
+	// the custom image configured in Settings (or an environment's resolved
+	// sandbox_image when uniform across the run). Filled by Service
+	// from trusted operator configuration, never from JSON, and folded into a
+	// sandbox job's fingerprint in its digest-canonical form so a daemon
+	// upgrade that leaves the sandbox image unchanged keeps the job cache
+	// intact.
 	SandboxImage string `json:"-"`
+	// JobSandboxImages optionally overrides SandboxImage for individual jobs,
+	// keyed by plan ID ("<workflow path>:<job id>") or bare job ID. Filled
+	// exclusively by Service from operator-trusted declarations (such as a
+	// leased environment's sandbox_image), never from JSON or
+	// workflow files. When absent for a job, SandboxImage applies.
+	JobSandboxImages map[string]string `json:"-"`
 	// Priority is the least this run's jobs rank at the deployment's job
 	// gate (GateRequest.Priority), whatever Engine.Priority says: grain's
 	// own trunk release-gate runs ask for PriorityReleaseGate
@@ -268,6 +275,23 @@ func (r Request) Normalize() Request {
 	r.BaseRef = strings.TrimPrefix(strings.TrimSpace(r.BaseRef), "refs/heads/")
 	r.Commit = strings.TrimSpace(r.Commit)
 	r.SandboxImage = strings.TrimSpace(r.SandboxImage)
+	if len(r.JobSandboxImages) > 0 {
+		cleaned := make(map[string]string, len(r.JobSandboxImages))
+		for k, v := range r.JobSandboxImages {
+			k = strings.TrimSpace(k)
+			v = strings.TrimSpace(v)
+			if k != "" && v != "" {
+				cleaned[k] = v
+			}
+		}
+		if len(cleaned) == 0 {
+			r.JobSandboxImages = nil
+		} else {
+			r.JobSandboxImages = cleaned
+		}
+	} else {
+		r.JobSandboxImages = nil
+	}
 	r.Capabilities = slices.Clone(r.Capabilities)
 	slices.Sort(r.Capabilities)
 	r.Capabilities = slices.Compact(r.Capabilities)
@@ -326,6 +350,26 @@ func (r Request) Validate() error {
 		return fmt.Errorf("ci: only a %s run can be a trusted schedule, not a %s run", EventSchedule, n.Event)
 	}
 	return nil
+}
+
+// SandboxImageFor returns the resolved OCI sandbox image for a job: a per-job
+// operator override from JobSandboxImages (matched by plan ID
+// "<workflowPath>:<jobID>" first, then bare jobID) when present, falling back
+// to the run's SandboxImage.
+func (r Request) SandboxImageFor(workflowPath, jobID string) string {
+	if len(r.JobSandboxImages) > 0 {
+		if workflowPath != "" && jobID != "" {
+			if img := strings.TrimSpace(r.JobSandboxImages[PlanID(workflowPath, jobID)]); img != "" {
+				return img
+			}
+		}
+		if jobID != "" {
+			if img := strings.TrimSpace(r.JobSandboxImages[jobID]); img != "" {
+				return img
+			}
+		}
+	}
+	return strings.TrimSpace(r.SandboxImage)
 }
 
 // ReleaseSecretsEligible reports whether this run may be handed the
@@ -450,6 +494,10 @@ type PlannedJob struct {
 	// BaseCommit is the base commit SHA this job was planned against, used
 	// to invalidate cached failures when the base branch advances.
 	BaseCommit string
+	// SandboxImage is the resolved OCI sandbox image this job is planned to
+	// run in, or empty for built-in daemon jobs and deployments with
+	// no configured image.
+	SandboxImage string `json:"sandboxImage,omitempty"`
 }
 
 // KeyedOnPaths reports whether this job's key is the content of the files
@@ -525,6 +573,10 @@ func PlanRunIn(req Request, workflows []Workflow, tree *Tree) (Plan, error) {
 				}
 				job.Steps[0].Run = actionsJobScript(job.Actions.WorkflowPath, job.ID, event, job.Actions.WorkflowText, job.Actions.ContainerCAEnv)
 			}
+			jobSandboxImage := ""
+			if job.Builtin == "" {
+				jobSandboxImage = req.SandboxImageFor(w.Path, job.ID)
+			}
 			pj := PlannedJob{
 				ID:           PlanID(w.Path, job.ID),
 				Workflow:     w.Name,
@@ -533,6 +585,7 @@ func PlanRunIn(req Request, workflows []Workflow, tree *Tree) (Plan, error) {
 				WorkflowEnv:  w.Env,
 				Key:          FingerprintIn(req, w, job, tree),
 				BaseCommit:   req.BaseCommit,
+				SandboxImage: jobSandboxImage,
 			}
 			if files, ok := tree.Match(job.Paths, job.PathsIgnore); ok {
 				pj.KeyedOnFiles = len(files)

@@ -518,11 +518,14 @@ func (k *K8sGranuleSandboxes) PodNameFor(sandbox string) (string, error) {
 // start the supervised forward session, and hand back a handle that deletes it
 // on Release.
 func (k *K8sGranuleSandboxes) Acquire(ctx context.Context, sandbox string, shape Shape) (Sandbox, error) {
+	resolved := shape.orDefault(k.defaultShape())
+	if err := unsupportedToolOverridesError(sandbox, "Kubernetes granule VM", resolved); err != nil {
+		return nil, err
+	}
 	name, err := k.PodNameFor(sandbox)
 	if err != nil {
 		return nil, err
 	}
-	resolved := shape.orDefault(k.defaultShape())
 	defer k.markBuilding(name)()
 	if err := k.create(ctx, sandbox, name, resolved); err != nil {
 		k.deleteQuietly(ctx, name)

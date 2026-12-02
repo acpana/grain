@@ -15,6 +15,7 @@
 package orchestrator
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
@@ -153,5 +154,139 @@ func TestContainerSandboxesNeverPullAReleaseAssetImage(t *testing.T) {
 		if never != wantNever {
 			t.Errorf("%s: --pull=never in docker run args = %v, want %v (%v)", image, never, wantNever, args)
 		}
+	}
+}
+
+func TestContainerSandboxImageAndToolVolumes(t *testing.T) {
+	c := NewContainerSandboxes(ContainerConfig{
+		Image:     "docker.io/grainai/sandbox-k8s:latest",
+		Workspace: "/home/debian",
+	})
+
+	// Empty Shape.Image falls back to CurrentImage() and mounts no volumes.
+	defaultArgs := c.runArgs("grain-sandbox-default", DefaultShape(), "")
+	if got := defaultArgs[len(defaultArgs)-3]; got != "docker.io/grainai/sandbox-k8s:latest" {
+		t.Fatalf("default runArgs image = %q, want deployment image (%v)", got, defaultArgs)
+	}
+
+	// Non-empty Shape.Image overrides CurrentImage() and ToolVolumes mount strictly :ro.
+	shape := Shape{
+		CPUs:     2,
+		MemoryMB: 2048,
+		Image:    "kcc-sandbox:local",
+		ToolVolumes: []ToolVolume{
+			{Source: "/opt/google-cloud-sdk", Target: "/opt/google-cloud-sdk"},
+			{Source: "/usr/local/bin/kubectl", Target: "/usr/local/bin/kubectl"},
+		},
+	}
+	args := c.runArgs("grain-sandbox-env", shape, "")
+	if got := args[len(args)-3]; got != "kcc-sandbox:local" {
+		t.Fatalf("override runArgs image = %q, want kcc-sandbox:local (%v)", got, args)
+	}
+
+	var mounts []string
+	for i := 0; i < len(args)-1; i++ {
+		if args[i] == "-v" {
+			mounts = append(mounts, args[i+1])
+		}
+	}
+	wantMounts := []string{
+		"/opt/google-cloud-sdk:/opt/google-cloud-sdk:ro",
+		"/usr/local/bin/kubectl:/usr/local/bin/kubectl:ro",
+	}
+	if strings.Join(mounts, "|") != strings.Join(wantMounts, "|") {
+		t.Fatalf("tool volume mounts = %q, want %q", mounts, wantMounts)
+	}
+	for _, a := range args {
+		if strings.Contains(a, ":rw") {
+			t.Errorf("docker run args %v must never permit :rw mounts", args)
+		}
+	}
+}
+
+func TestContainerSandboxAcquireValidatesOverridesBeforeDocker(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "docker.calls")
+	docker := filepath.Join(dir, "docker")
+	writeExecutableStub(t, docker, "#!/bin/sh\necho \"$*\" >> "+logPath+"\nexit 0\n")
+
+	c := NewContainerSandboxes(ContainerConfig{
+		Docker:    docker,
+		Image:     "docker.io/grainai/sandbox-k8s:latest",
+		Workspace: "/home/debian",
+		Network:   "mine",
+		Fence:     ContainerFenceOff,
+	})
+
+	badShapes := []struct {
+		name  string
+		shape Shape
+	}{
+		{"invalid image shell metachar", Shape{Image: "kcc-sandbox:local;id"}},
+		{"digest-less grain pull", Shape{Image: "grain/sandbox:latest"}},
+		{"reserved target .grain", Shape{ToolVolumes: []ToolVolume{{Source: "/opt/tools", Target: "/home/debian/.grain"}}}},
+		{"reserved ancestor /home/debian", Shape{ToolVolumes: []ToolVolume{{Source: "/opt/tools", Target: "/home/debian"}}}},
+		{"reserved target /etc/sudoers", Shape{ToolVolumes: []ToolVolume{{Source: "/opt/tools", Target: "/etc/sudoers"}}}},
+		{"rw smuggling via colon", Shape{ToolVolumes: []ToolVolume{{Source: "/opt/tools", Target: "/opt/tools:rw"}}}},
+		{"relative target", Shape{ToolVolumes: []ToolVolume{{Source: "/opt/tools", Target: "opt/tools"}}}},
+		{"duplicate target", Shape{ToolVolumes: []ToolVolume{
+			{Source: "/opt/a", Target: "/opt/tools"},
+			{Source: "/opt/b", Target: "/opt/tools"},
+		}}},
+	}
+	for _, tc := range badShapes {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := c.Acquire(t.Context(), "bad-1", tc.shape); err == nil {
+				t.Fatalf("Acquire(%+v) succeeded, want validation error", tc.shape)
+			}
+		})
+	}
+	if data, err := os.ReadFile(logPath); err == nil && len(bytes.TrimSpace(data)) > 0 {
+		t.Fatalf("invalid overrides invoked docker:\n%s", data)
+	}
+
+	// Valid override reaches docker run with the custom image and :ro mount,
+	// and Rebuild preserves both.
+	validShape := Shape{
+		Image:       "kcc-sandbox:local",
+		ToolVolumes: []ToolVolume{{Source: "/opt/google-cloud-sdk", Target: "/opt/google-cloud-sdk"}},
+	}
+	sb, err := c.Acquire(t.Context(), "ok-1", validShape)
+	if err != nil {
+		t.Fatalf("Acquire(valid override): %v", err)
+	}
+	rebuilder, ok := sb.(SandboxRebuilder)
+	if !ok {
+		t.Fatal("container sandbox does not implement SandboxRebuilder")
+	}
+	if err := rebuilder.Rebuild(t.Context()); err != nil {
+		t.Fatalf("Rebuild: %v", err)
+	}
+	if err := sb.Release(t.Context()); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCalls := 0
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		if !strings.HasPrefix(line, "run ") {
+			continue
+		}
+		runCalls++
+		if !strings.Contains(line, "-v /opt/google-cloud-sdk:/opt/google-cloud-sdk:ro") {
+			t.Errorf("docker run call %q missing :ro tool volume mount", line)
+		}
+		if strings.Contains(line, ":rw") {
+			t.Errorf("docker run call %q contains :rw mount", line)
+		}
+		if !strings.HasSuffix(line, "--workdir /home/debian kcc-sandbox:local sleep infinity") {
+			t.Errorf("docker run call %q did not use override image kcc-sandbox:local", line)
+		}
+	}
+	if runCalls != 2 {
+		t.Fatalf("expected 2 docker run calls (Acquire + Rebuild), got %d:\n%s", runCalls, data)
 	}
 }

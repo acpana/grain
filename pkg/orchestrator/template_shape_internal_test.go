@@ -70,7 +70,7 @@ func TestATemplatesSandboxSizeIsNotAskedOfAHostDirectoryBackend(t *testing.T) {
 				}
 				return
 			}
-			if got != c.shape {
+			if !got.Equal(c.shape) {
 				t.Fatalf("shape = %+v, want it untouched: %+v", got, c.shape)
 			}
 		})

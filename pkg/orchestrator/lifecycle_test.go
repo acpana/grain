@@ -621,7 +621,7 @@ func TestRunCycleAcquiresTheSandboxWithTheTasksOwnShape(t *testing.T) {
 	// sandbox may give it the operator's -host-sandbox-env. And the agent
 	// class: an ordinary task's sandbox ranks below an interactive one's.
 	want := orchestrator.Shape{CPUs: 8, MemoryMB: 16384, DiskGB: 40, OperatorEnv: true, Class: orchestrator.SandboxClassAgent}
-	if acquired[0].shape != want {
+	if !acquired[0].shape.Equal(want) {
 		t.Errorf("Acquire shape = %+v, want %+v -- a task's override is a create-time argument now", acquired[0].shape, want)
 	}
 }

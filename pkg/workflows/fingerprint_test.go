@@ -89,3 +89,72 @@ func TestFingerprintCanonicalizesDigestPinnedSandboxImageAndExcludesBuiltinJobs(
 		t.Error("a built-in job runs inside the daemon rather than a sandbox, so the sandbox image must not move its key")
 	}
 }
+
+func TestFingerprintPerJobSandboxImageOverrideAndPlanProvenance(t *testing.T) {
+	w := mustParse(t, ".grain/workflows/verify.yml",
+		"on: push\njobs:\n  unit:\n    steps:\n      - run: go test ./...\n  ha:\n    steps:\n      - run: ./scripts/ha-test.sh\n")
+	digest := "sha256:6b2003bc1c0cfbb39c62a68421ab9fa9d4fc82183ab8f3775c4892cf54e02203"
+	baseReq := Request{
+		Repo:         "example/app",
+		Ref:          "main",
+		Commit:       "abc123",
+		Event:        EventPush,
+		SandboxImage: "docker.io/grainai/sandbox-k8s:latest",
+	}
+	basePlan, err := PlanRun(baseReq, []Workflow{w})
+	if err != nil {
+		t.Fatalf("PlanRun(base): %v", err)
+	}
+
+	overrideReq := baseReq
+	overrideReq.JobSandboxImages = map[string]string{
+		PlanID(w.Path, "ha"): "kcc-sandbox:local",
+	}
+	overridePlan, err := PlanRun(overrideReq, []Workflow{w})
+	if err != nil {
+		t.Fatalf("PlanRun(override): %v", err)
+	}
+
+	if overridePlan.Key == basePlan.Key {
+		t.Error("overriding a job's sandbox image must change the run's plan key")
+	}
+
+	byID := func(p Plan) map[string]PlannedJob {
+		out := map[string]PlannedJob{}
+		for _, j := range p.Jobs {
+			out[j.Job.ID] = j
+		}
+		return out
+	}
+	baseJobs, overrideJobs := byID(basePlan), byID(overridePlan)
+
+	if overrideJobs["unit"].SandboxImage != "docker.io/grainai/sandbox-k8s:latest" {
+		t.Errorf("unit PlannedJob.SandboxImage = %q, want deployment default", overrideJobs["unit"].SandboxImage)
+	}
+	if overrideJobs["unit"].Key != baseJobs["unit"].Key {
+		t.Error("overriding ha's sandbox image must not change unit's fingerprint")
+	}
+
+	if overrideJobs["ha"].SandboxImage != "kcc-sandbox:local" {
+		t.Errorf("ha PlannedJob.SandboxImage = %q, want kcc-sandbox:local", overrideJobs["ha"].SandboxImage)
+	}
+	if overrideJobs["ha"].Key == baseJobs["ha"].Key {
+		t.Error("overriding ha's sandbox image must change ha's fingerprint")
+	}
+
+	// Digest-pinned per-job overrides canonicalize tag drift identically to Request.SandboxImage.
+	pin1 := baseReq
+	pin1.JobSandboxImages = map[string]string{"ha": "registry.example/kcc-sandbox:v1@" + digest}
+	pin2 := baseReq
+	pin2.JobSandboxImages = map[string]string{PlanID(w.Path, "ha"): "registry.example/kcc-sandbox:v2@" + digest}
+	if Fingerprint(pin1, w, overrideJobs["ha"].Job) != Fingerprint(pin2, w, overrideJobs["ha"].Job) {
+		t.Error("digest-pinned per-job sandbox images with different tags must share a fingerprint")
+	}
+
+	// Built-in jobs never inherit per-job sandbox image overrides.
+	builtin := overrideJobs["ha"].Job
+	builtin.Builtin = "grain:state-check"
+	if Fingerprint(baseReq, w, builtin) != Fingerprint(overrideReq, w, builtin) {
+		t.Error("built-in job fingerprint must ignore JobSandboxImages")
+	}
+}

@@ -850,6 +850,9 @@ func (k *GranuleSandboxes) AcquireUnder(ctx context.Context, parent, sandbox str
 // resolver has no answer for it (createArgsWithImage's own comment). An
 // empty image is Acquire exactly, and is every caller but serving.go.
 func (k *GranuleSandboxes) acquire(ctx context.Context, sandbox string, shape Shape, image, parent string) (*granuleSandbox, error) {
+	if err := unsupportedToolOverridesError(sandbox, "granule VM", shape.orDefault(k.defaultShape())); err != nil {
+		return nil, err
+	}
 	name, err := k.VMNameFor(sandbox)
 	if err != nil {
 		return nil, err

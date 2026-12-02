@@ -244,13 +244,36 @@ func (c *ContainerSandboxes) runArgs(name string, resolved Shape, srcVolume stri
 	if srcVolume != "" {
 		args = append(args, grainSourceMountArgs(srcVolume)...)
 	}
-	image := c.CurrentImage()
+	for _, v := range resolved.ToolVolumes {
+		// Operator-declared tool volumes are strictly read-only.
+		args = append(args, "-v", v.Source+":"+v.Target+":ro")
+	}
+	image := c.imageFor(resolved)
 	if releaseAssetImageRef(image) {
 		// docker run pulls a missing image by default, and this name
 		// would be pulled from Docker Hub's grain/ namespace.
 		args = append(args, "--pull=never")
 	}
 	return append(args, "--workdir", c.cfg.Workspace, image, "sleep", "infinity")
+}
+
+// imageFor returns the OCI image to create a sandbox container from: the
+// per-run operator override in resolved.Image when non-empty,
+// falling back to the deployment-wide image from CurrentImage().
+func (c *ContainerSandboxes) imageFor(resolved Shape) string {
+	if resolved.Image != "" {
+		return resolved.Image
+	}
+	return c.CurrentImage()
+}
+
+func validateContainerToolOverrides(resolved Shape) error {
+	if resolved.Image != "" {
+		if err := ValidateSandboxImage(resolved.Image); err != nil {
+			return err
+		}
+	}
+	return ValidateToolVolumes(resolved.ToolVolumes)
 }
 
 // releaseAssetImageRef reports whether image is the local tag a release
@@ -266,11 +289,15 @@ func releaseAssetImageRef(image string) bool {
 }
 
 func (c *ContainerSandboxes) create(ctx context.Context, name string, shape Shape, srcVolume string) error {
+	resolved := shape.orDefault(DefaultShape())
+	if err := validateContainerToolOverrides(resolved); err != nil {
+		return err
+	}
 	_, _ = c.run(context.Background(), "rm", "-f", name)
 	if err := c.ensureNetwork(ctx); err != nil {
 		return err
 	}
-	args := c.runArgs(name, shape.orDefault(DefaultShape()), srcVolume)
+	args := c.runArgs(name, resolved, srcVolume)
 	if _, err := c.run(ctx, args...); err != nil {
 		return fmt.Errorf("orchestrator: creating sandbox container %q: %w", name, err)
 	}
@@ -291,13 +318,16 @@ func (c *ContainerSandboxes) create(ctx context.Context, name string, shape Shap
 // grain's git proxy on the host. A container create fences (fence) is not
 // handed over unless its fence is installed.
 func (c *ContainerSandboxes) Acquire(ctx context.Context, sandbox string, shape Shape) (Sandbox, error) {
-	if c.CurrentImage() == "" {
+	resolved := shape.orDefault(c.defaultShape())
+	if c.imageFor(resolved) == "" {
 		return nil, errors.New("orchestrator: container sandbox image is required")
 	}
 	if c.cfg.Workspace == "" {
 		return nil, errors.New("orchestrator: container sandbox workspace is required")
 	}
-	resolved := shape.orDefault(c.defaultShape())
+	if err := validateContainerToolOverrides(resolved); err != nil {
+		return nil, err
+	}
 	if resolved.NetworkAccess == model.NetworkNone {
 		return nil, fmt.Errorf("orchestrator: sandbox %q asks for no network access, but the local container backend cannot withhold the internet while retaining access to grain's git proxy", sandbox)
 	}

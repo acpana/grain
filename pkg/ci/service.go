@@ -23,6 +23,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -65,6 +66,12 @@ type Service struct {
 	// sandboxes from right now, for Request.SandboxImage. nil leaves it
 	// empty (host sandboxes, or tests with no image configured).
 	SandboxImage func() string
+	// JobSandboxImage, when set, resolves an operator-trusted per-job OCI
+	// sandbox image override (for example from a leased environment's
+	// sandbox_image) before planning and fingerprinting. Returning
+	// "" falls back to SandboxImage. Returning an error refuses Start before
+	// any sandbox boots (e.g. conflicting sandbox_image values across grants).
+	JobSandboxImage func(ctx context.Context, req Request, workflow Workflow, job Job) (string, error)
 	// Engine runs them. Required.
 	Engine *Engine
 	// Runs is where results are kept; nil means an in-memory one is made
@@ -346,6 +353,7 @@ func (s *Service) Start(ctx context.Context, req Request) (Run, error) {
 		req.DeployedImages = s.DeployedImages()
 	}
 	req.SandboxImage = ""
+	req.JobSandboxImages = nil
 	if s.SandboxImage != nil {
 		req.SandboxImage = s.SandboxImage()
 	}
@@ -374,6 +382,9 @@ func (s *Service) Start(ctx context.Context, req Request) (Run, error) {
 			}
 			return Run{}, err
 		}
+	}
+	if err := s.resolveJobSandboxImages(ctx, &req, workflows); err != nil {
+		return Run{}, err
 	}
 	plan, err := PlanRunIn(req, workflows, tree)
 	if err != nil {
@@ -541,23 +552,24 @@ func (s *Service) Detach() {
 }
 
 type persistedPlan struct {
-	Plan                   Plan     `json:"plan"`
-	Capabilities           []string `json:"capabilities,omitempty"`
-	TrustedRelease         bool     `json:"trusted_release,omitempty"`
-	TrustedSchedule        bool     `json:"trusted_schedule,omitempty"`
-	ReleaseSecrets         []string `json:"release_secrets,omitempty"`
-	WithholdEventGated     bool     `json:"withhold_event_gated,omitempty"`
-	WithholdReleaseSecrets bool     `json:"withhold_release_secrets,omitempty"`
-	WithholdReason         string   `json:"withhold_reason,omitempty"`
-	ReleaseRefVouched      bool     `json:"release_ref_vouched,omitempty"`
-	LifecycleImage         string   `json:"lifecycle_image,omitempty"`
-	DeployedImages         []string `json:"deployed_images,omitempty"`
-	SandboxImage           string   `json:"sandbox_image,omitempty"`
-	Priority               Priority `json:"priority,omitempty"`
-	GateOnBase             bool     `json:"gate_on_base,omitempty"`
-	BaseRef                string   `json:"base_ref,omitempty"`
-	Recheck                bool     `json:"recheck,omitempty"`
-	UntrustedCommit        string   `json:"untrusted_commit,omitempty"`
+	Plan                   Plan              `json:"plan"`
+	Capabilities           []string          `json:"capabilities,omitempty"`
+	TrustedRelease         bool              `json:"trusted_release,omitempty"`
+	TrustedSchedule        bool              `json:"trusted_schedule,omitempty"`
+	ReleaseSecrets         []string          `json:"release_secrets,omitempty"`
+	WithholdEventGated     bool              `json:"withhold_event_gated,omitempty"`
+	WithholdReleaseSecrets bool              `json:"withhold_release_secrets,omitempty"`
+	WithholdReason         string            `json:"withhold_reason,omitempty"`
+	ReleaseRefVouched      bool              `json:"release_ref_vouched,omitempty"`
+	LifecycleImage         string            `json:"lifecycle_image,omitempty"`
+	DeployedImages         []string          `json:"deployed_images,omitempty"`
+	SandboxImage           string            `json:"sandbox_image,omitempty"`
+	JobSandboxImages       map[string]string `json:"job_sandbox_images,omitempty"`
+	Priority               Priority          `json:"priority,omitempty"`
+	GateOnBase             bool              `json:"gate_on_base,omitempty"`
+	BaseRef                string            `json:"base_ref,omitempty"`
+	Recheck                bool              `json:"recheck,omitempty"`
+	UntrustedCommit        string            `json:"untrusted_commit,omitempty"`
 }
 
 func (s *Service) planPath(runID string) string {
@@ -589,6 +601,7 @@ func (s *Service) savePlan(runID string, plan Plan) {
 		LifecycleImage:         req.LifecycleImage,
 		DeployedImages:         req.DeployedImages,
 		SandboxImage:           req.SandboxImage,
+		JobSandboxImages:       req.JobSandboxImages,
 		Priority:               req.Priority,
 		GateOnBase:             req.GateOnBase,
 		BaseRef:                req.BaseRef,
@@ -631,6 +644,7 @@ func (s *Service) loadPlan(runID string) (Plan, bool) {
 	plan.Request.LifecycleImage = wrapped.LifecycleImage
 	plan.Request.DeployedImages = wrapped.DeployedImages
 	plan.Request.SandboxImage = wrapped.SandboxImage
+	plan.Request.JobSandboxImages = wrapped.JobSandboxImages
 	plan.Request.Priority = wrapped.Priority
 	plan.Request.GateOnBase = wrapped.GateOnBase
 	plan.Request.BaseRef = wrapped.BaseRef
@@ -694,6 +708,9 @@ func (s *Service) ReconstructPlan(ctx context.Context, run Run) (Plan, error) {
 		return Plan{}, err
 	}
 	req = s.vouchForCommit(ctx, req, commit)
+	if err := s.resolveJobSandboxImages(ctx, &req, workflows); err != nil {
+		return Plan{}, err
+	}
 	plan, err := PlanRunIn(req, workflows, tree)
 	if err != nil {
 		return Plan{}, err
@@ -708,6 +725,64 @@ func (s *Service) ReconstructPlan(ctx context.Context, run Run) (Plan, error) {
 		return Plan{}, fmt.Errorf("ci: run %s's re-planned jobs are not the jobs it was started with", run.ID)
 	}
 	return plan, nil
+}
+
+// resolveJobSandboxImages calls Service.JobSandboxImage for every matching
+// non-builtin job in workflows and records operator-resolved per-job image
+// overrides on req.JobSandboxImages. When every matching non-builtin
+// job resolves to the same non-empty image override, req.SandboxImage is also
+// updated so run-level request provenance reflects the exact image used.
+func (s *Service) resolveJobSandboxImages(ctx context.Context, req *Request, workflows []Workflow) error {
+	if s.JobSandboxImage == nil {
+		return nil
+	}
+	sorted := append([]Workflow(nil), workflows...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Path < sorted[j].Path })
+
+	overrides := map[string]string{}
+	totalSandboxJobs := 0
+	uniformImage := ""
+	uniform := true
+
+	for _, w := range sorted {
+		if req.Workflow != "" && w.Path != req.Workflow {
+			continue
+		}
+		if _, matches := WorkflowEvent(w, *req); !matches {
+			continue
+		}
+		if w.PlanningError() != nil {
+			continue
+		}
+		for _, job := range w.Jobs {
+			if job.Builtin != "" {
+				continue
+			}
+			totalSandboxJobs++
+			img, err := s.JobSandboxImage(ctx, *req, w, job)
+			if err != nil {
+				return fmt.Errorf("ci: resolving sandbox image for %s: %w", PlanID(w.Path, job.ID), err)
+			}
+			img = strings.TrimSpace(img)
+			if img == "" {
+				uniform = false
+				continue
+			}
+			overrides[PlanID(w.Path, job.ID)] = img
+			if uniformImage == "" {
+				uniformImage = img
+			} else if img != uniformImage {
+				uniform = false
+			}
+		}
+	}
+	if len(overrides) > 0 {
+		req.JobSandboxImages = overrides
+		if uniform && totalSandboxJobs > 0 && uniformImage != "" {
+			req.SandboxImage = uniformImage
+		}
+	}
+	return nil
 }
 
 // sameJobSet reports whether recorded and planned name exactly the same

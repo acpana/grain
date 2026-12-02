@@ -148,7 +148,7 @@ func TestLiveConfigPushesAChangedSandboxShapeToTheBackend(t *testing.T) {
 	putConfig(t, store, changed)
 	live.Refresh(ctx, &deps)
 
-	if want := (orchestrator.Shape{CPUs: 4, MemoryMB: 8192, DiskGB: 40}); sandboxes.shape != want {
+	if want := (orchestrator.Shape{CPUs: 4, MemoryMB: 8192, DiskGB: 40}); !sandboxes.shape.Equal(want) {
 		t.Fatalf("default shape = %+v, want %+v", sandboxes.shape, want)
 	}
 
@@ -159,7 +159,7 @@ func TestLiveConfigPushesAChangedSandboxShapeToTheBackend(t *testing.T) {
 	putConfig(t, store, changed)
 	live.Refresh(ctx, &deps)
 
-	if want := (orchestrator.Shape{CPUs: 4, MemoryMB: 8192, DiskGB: 80}); sandboxes.shape != want {
+	if want := (orchestrator.Shape{CPUs: 4, MemoryMB: 8192, DiskGB: 80}); !sandboxes.shape.Equal(want) {
 		t.Fatalf("default shape after a disk-only change = %+v, want %+v", sandboxes.shape, want)
 	}
 }

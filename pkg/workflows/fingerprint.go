@@ -202,7 +202,7 @@ func FingerprintIn(req Request, w Workflow, job Job, tree *Tree) Key {
 	req = req.Normalize()
 	sandboxImage := ""
 	if job.Builtin == "" {
-		sandboxImage = CanonicalSandboxImage(req.SandboxImage)
+		sandboxImage = CanonicalSandboxImage(req.SandboxImageFor(w.Path, job.ID))
 	}
 	fp := jobFingerprint{
 		Capabilities:   req.Capabilities,

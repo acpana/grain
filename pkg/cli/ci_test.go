@@ -200,7 +200,7 @@ func TestACIJobsSandboxIsCheckedOutAtTheCommitUnderTest(t *testing.T) {
 	if backend.acquired != "ci-run1-tests-build" {
 		t.Errorf("backend was asked for %q, want the name the engine derived", backend.acquired)
 	}
-	if backend.shape != (orchestrator.Shape{CPUs: 2, MemoryMB: 4096, NetworkAccess: model.NetworkOpen, Class: orchestrator.SandboxClassCI}) {
+	if !backend.shape.Equal(orchestrator.Shape{CPUs: 2, MemoryMB: 4096, NetworkAccess: model.NetworkOpen, Class: orchestrator.SandboxClassCI}) {
 		t.Errorf("backend was asked for shape %+v, want the job's size and GitHub-compatible open network", backend.shape)
 	}
 	if job.Name() != "ci-run1-tests-build" {
@@ -305,7 +305,7 @@ func TestACIJobTreatsSandboxDimensionsAsAtLeastFloorAgainstDeploymentDefault(t *
 				release()
 				t.Fatalf("adapter.Acquire: %v", err)
 			}
-			if backend.shape != tc.wantAcquired {
+			if !backend.shape.Equal(tc.wantAcquired) {
 				t.Errorf("backend acquired shape %+v, want %+v", backend.shape, tc.wantAcquired)
 			}
 			_ = job.Release(context.Background())

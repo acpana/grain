@@ -1014,7 +1014,7 @@ func TestDefaultShapeForHost(t *testing.T) {
 		{"n2 cloudtop (96 vCPU / 242 GiB)", 96, 247808, orchestrator.Shape{CPUs: 8, MemoryMB: 16384, DiskGB: 30}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := orchestrator.DefaultShapeForHost(tc.cpus, tc.memMB); got != tc.want {
+			if got := orchestrator.DefaultShapeForHost(tc.cpus, tc.memMB); !got.Equal(tc.want) {
 				t.Errorf("DefaultShapeForHost(%d, %d) = %+v, want %+v", tc.cpus, tc.memMB, got, tc.want)
 			}
 		})
