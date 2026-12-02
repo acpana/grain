@@ -76,7 +76,7 @@ Usage of grain daemon:
   -container-sandbox-cap-add string
     	comma-separated Linux capabilities handed back to local sandbox containers, which otherwise run with every capability dropped and no-new-privileges set; the stock sandbox image needs none
   -container-sandbox-fence string
-    	auto, require or off: whether local sandbox containers are fenced off from this host, its networks and link-local (the metadata server) by a per-container nftables chain. auto fences when nft can be run and otherwise runs containers unfenced and refuses external capability grants; require refuses a container that cannot be fenced; off never fences and refuses external capability grants (default "auto")
+    	auto, require, proxy or off: how local sandbox containers are fenced off from this host, its networks and link-local (the metadata server). auto fences with a per-container nftables chain when nft can be run and otherwise runs containers unfenced and refuses external capability grants; require refuses a container that cannot be fenced with nft; proxy runs containers rootlessly with --network none, bridging daemon services and an openFence HTTP/HTTPS CONNECT egress proxy over per-sandbox Unix sockets (and supports network: none); off never fences and refuses external capability grants (default "auto")
   -container-sandbox-image string
     	image used by local container sandboxes (default "docker.io/grainai/sandbox-k8s:latest")
   -container-sandbox-network string

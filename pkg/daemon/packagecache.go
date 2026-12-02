@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/ai-on-gke/grain/pkg/gitproxy"
+	"github.com/ai-on-gke/grain/pkg/orchestrator"
 	"github.com/ai-on-gke/grain/pkg/pkgcache"
 	"github.com/ai-on-gke/grain/pkg/ui"
 )
@@ -438,7 +439,7 @@ func startPackageCacheFrom(cfg Config, fabric Fabric, upstreams packageCacheUpst
 		transparentErr      error
 		transparentShutdown = noop
 	)
-	interceptionPossible := ca != nil
+	interceptionPossible := ca != nil && !(cfg.ContainerSandboxes && cfg.ContainerFence == orchestrator.ContainerFenceProxy)
 	if interceptionPossible {
 		transparent, transparentErr = StartTransparentServers(httpsAddr, httpAddr, handler, ca)
 		if transparentErr == nil {

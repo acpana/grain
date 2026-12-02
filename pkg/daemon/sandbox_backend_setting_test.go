@@ -22,8 +22,10 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ai-on-gke/grain/pkg/model"
+	"github.com/ai-on-gke/grain/pkg/orchestrator"
 )
 
 func TestAvailableSandboxBackendsFollowConfiguredStartupMethods(t *testing.T) {
@@ -608,6 +610,41 @@ func TestSandboxAdvertiseHostAndEndpointPortsForOffClusterK8sGranule(t *testing.
 	gotPorts := ports.EndpointPorts()
 	if len(gotPorts) != 1 || gotPorts[0] <= 0 {
 		t.Fatalf("ports.EndpointPorts() = %v, want 1 positive port", gotPorts)
+	}
+}
+
+func TestContainerFenceProxyAdvertisesLoopbackWithoutGitProxyHost(t *testing.T) {
+	cfg := Config{
+		DataDir:            t.TempDir(),
+		MaxWorkers:         1,
+		PollInterval:       time.Second,
+		ContainerSandboxes: true,
+		ContainerImage:     "example/guest",
+		ContainerFence:     orchestrator.ContainerFenceProxy,
+	}
+	if err := CheckDaemonFlags(cfg, false, nil); err != nil {
+		t.Fatalf("CheckDaemonFlags(proxy fence without -container-git-proxy-host) = %v, want nil", err)
+	}
+	if !cfg.sandboxBackendAvailable(model.SandboxBackendContainer) {
+		t.Fatal("sandboxBackendAvailable(container) = false under proxy fence without ContainerGitProxyHost, want true")
+	}
+	if got := SandboxAdvertiseHost(cfg); got != "127.0.0.1" {
+		t.Fatalf("SandboxAdvertiseHost(container proxy) = %q, want 127.0.0.1", got)
+	}
+	// Even if ContainerGitProxyHost was left set from an earlier bridge config,
+	// proxy mode advertises 127.0.0.1 so services are reached via services.sock.
+	cfg.ContainerGitProxyHost = "172.18.0.1"
+	if got := SandboxAdvertiseHost(cfg); got != "127.0.0.1" {
+		t.Fatalf("SandboxAdvertiseHost(container proxy with bridge host set) = %q, want 127.0.0.1", got)
+	}
+	fabric := NewDirect(SandboxAdvertiseHost(cfg))
+	ep, stop, err := fabric.Serve("git proxy", http.NewServeMux())
+	if err != nil {
+		t.Fatalf("fabric.Serve: %v", err)
+	}
+	defer stop(context.Background())
+	if !strings.HasPrefix(ep.URL, "http://127.0.0.1:") || !strings.HasPrefix(ep.Bound, "127.0.0.1:") {
+		t.Errorf("ep = %+v, want loopback URL and loopback bind", ep)
 	}
 }
 

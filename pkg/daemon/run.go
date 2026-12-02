@@ -654,6 +654,8 @@ func Run(ctx context.Context, cfg Config) error {
 			// services at, and only the ports those services listen on.
 			Fence: cfg.ContainerFence, GitProxyHost: cfg.ContainerGitProxyHost,
 			SandboxServicePorts: servicePorts.Ports,
+			DataDir:             cfg.DataDir,
+			ProxyServicePorts:   servicePorts.EndpointPorts,
 		})
 		log.Printf("grain daemon: container sandboxing -- one local Docker container per run from image %q", startImage)
 	} else if cfg.K8sSandboxes {

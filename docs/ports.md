@@ -22,7 +22,7 @@ The range is split so that adding one kind of port never moves another:
 | Range     | For                                                        | Allocated                                    |
 |-----------|------------------------------------------------------------|----------------------------------------------|
 | 4242      | the daemon's UI and API                                    | `ports.UI`                                   |
-| 4243-4249 | further daemon services that operators or remote machines connect to | 4243 (`ports.DaemonServicesMin`) was the retired remote-executor listener's; 4244 is the sandbox-access acceptor (`ports.SandboxAccess`) |
+| 4243-4249 | further daemon services that operators or remote machines connect to | 4243 (`ports.DaemonServicesMin`) was the retired remote-executor listener's; 4244 is the sandbox-access acceptor (`ports.SandboxAccess`); 4245 is the container-loopback egress proxy for `-container-sandbox-fence=proxy` (`ports.ContainerEgressProxy`) |
 | 4280-4289 | persistent sandboxes' `host_port` (staging environments)   | 4280: the staging grain (`ports.StagingGrain`) |
 | 4290-4299 | dev and demo servers                                       | 4290: `grain demo` (`ports.Demo`)            |
 | 4251      | the gchat capability server's data plane (loopback) | `intree.DefaultGChatPort` (`pkg/capability/intree/gchat.go`) |
@@ -81,6 +81,7 @@ Class:
 |------|-------|-------|-------|
 | 4242 | operator | daemon UI/API | `grain daemon -ui-addr` default `0.0.0.0:4242` (`pkg/cli/daemon.go`), the CLI's `http://127.0.0.1:4242` (`pkg/cli/main.go`), `hostinit.DefaultUIAddr`, `scripts/setup.sh` and a wrapper distribution's own installer `GRAIN_UI_ADDR`, `scripts/client.sh`, `ui/vite.config.js` dev proxy |
 | 4244 | operator | sandbox-access acceptor: k8s-granule sandbox pods' wrappers dial out to it over mTLS | `ports.SandboxAccess`, `sandboxaccess.DefaultPort`; `-sandbox-access-addr=:4244` and the `grain-access` Service in `deploy/kubernetes/grain-granule.yaml` |
+| 4245 | sandbox | container-loopback egress proxy for `-container-sandbox-fence=proxy`: bridges `HTTP_PROXY`/`HTTPS_PROXY` inside `--network none` containers over `/run/grain-net/egress.sock` | `ports.ContainerEgressProxy` (`pkg/orchestrator/container_fence_proxy.go`) |
 | 4280 | operator | the staging grain persistent sandbox | a persistent sandbox's `host_port` (grain/config `tables/persistent_sandbox.json`); see [below](#persistent-sandboxes) |
 | 4251 | operator | gchat capability data plane (container, or on the host via host) | `-listen 127.0.0.1:4251`, `intree.DefaultGChatPort`; the built-in entry's args and host's `grain-gchat` entry |
 | 4252 | operator | gcp capability token data plane, for permission sets over an existing service account with `credential: token`; listens only once such a set is configured | `-listen 127.0.0.1:4252`, `intree.DefaultGCPTokenPort` |

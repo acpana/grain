@@ -19,8 +19,86 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"path/filepath"
 	"strings"
 )
+
+const (
+	// DefaultNFTPath is the fallback nft binary path used in workstation
+	// sudoers remediation commands when nft is not yet installed on the host.
+	DefaultNFTPath = "/usr/sbin/nft"
+
+	// ContainerFenceProxyFlag is the daemon/init flag that enables rootless
+	// proxy container fencing.
+	ContainerFenceProxyFlag = "-container-sandbox-fence=proxy"
+
+	// ContainerFenceProxyAvailable reports whether rootless proxy container
+	// fencing (-container-sandbox-fence=proxy) is compiled into this
+	// build.
+	ContainerFenceProxyAvailable = true
+)
+
+// hostFindNFTBinary locates the host nft binary; tests may replace it.
+var hostFindNFTBinary = findNFTBinary
+
+// ContainerFenceRemediation describes how an operator can enable container
+// sandbox fencing on a host where it is currently inactive.
+type ContainerFenceRemediation struct {
+	ProxyModeAvailable bool   `json:"proxyModeAvailable"`
+	ProxyFlag          string `json:"proxyFlag,omitempty"`
+	NFTSudoersCommand  string `json:"nftSudoersCommand,omitempty"`
+}
+
+// ContainerFenceStatus reports the container backend's current fencing state,
+// enforcement mechanism, and remediation instructions.
+type ContainerFenceStatus struct {
+	Backend     string                     `json:"backend"`
+	Mode        string                     `json:"mode"`
+	Active      bool                       `json:"active"`
+	Mechanism   string                     `json:"mechanism"`
+	Reason      string                     `json:"reason,omitempty"`
+	Remediation *ContainerFenceRemediation `json:"remediation,omitempty"`
+}
+
+// ProbeNFT checks whether this process can run host nftables commands
+// directly or via passwordless sudo (`sudo -n nft`). A nil error means nft is
+// runnable for container fencing.
+func ProbeNFT(ctx context.Context) error {
+	_, err := hostNFT(ctx, "", "list", "tables")
+	return err
+}
+
+// DetectedNFTPath returns the host nft binary path when found, or
+// DefaultNFTPath ("/usr/sbin/nft") when nft is not installed or its path is
+// not safe for a sudoers rule.
+func DetectedNFTPath() string {
+	p, err := hostFindNFTBinary()
+	if err != nil {
+		return DefaultNFTPath
+	}
+	return normalizeNFTPathForSudoers(p)
+}
+
+func normalizeNFTPathForSudoers(nftPath string) string {
+	p := strings.TrimSpace(nftPath)
+	if p == "" || !filepath.IsAbs(p) || strings.ContainsAny(p, " \t\r\n'\"\\") {
+		return DefaultNFTPath
+	}
+	return filepath.Clean(p)
+}
+
+// NFTSudoersCommand builds the copy-pasteable workstation remediation commands
+// to install nftables, grant passwordless sudo for nftPath (defaulting to
+// DefaultNFTPath), and restart the user's grain service.
+func NFTSudoersCommand(nftPath string) string {
+	p := normalizeNFTPathForSudoers(nftPath)
+	return strings.Join([]string{
+		"sudo apt-get install -y nftables",
+		fmt.Sprintf("printf '%%s ALL=(root) NOPASSWD: %s\\n' \"$USER\" | sudo tee /etc/sudoers.d/grain-workstation-nft >/dev/null", p),
+		"sudo chmod 0440 /etc/sudoers.d/grain-workstation-nft",
+		"systemctl --user restart grain",
+	}, "\n")
+}
 
 // ContainerFenceMode is whether the container backend fences its
 // sandboxes off from this host, its networks and link-local (the
@@ -40,6 +118,12 @@ const (
 	// ContainerFenceRequire fences every container and refuses one
 	// whose chain cannot be installed, nft missing included.
 	ContainerFenceRequire ContainerFenceMode = "require"
+	// ContainerFenceProxy fences every container rootlessly:
+	// containers launch with --network none and a per-sandbox Unix socket
+	// directory carrying all daemon services (services.sock) and, for
+	// NetworkOpen, a host-side HTTP/HTTPS CONNECT egress proxy
+	// (egress.sock) enforcing openFence's destination IP/CIDR blocklist.
+	ContainerFenceProxy ContainerFenceMode = "proxy"
 	// ContainerFenceOff fences nothing, as this backend did before it
 	// could, and refuses external capability grants.
 	ContainerFenceOff ContainerFenceMode = "off"
@@ -51,10 +135,10 @@ func ParseContainerFenceMode(s string) (ContainerFenceMode, error) {
 	switch m := ContainerFenceMode(strings.TrimSpace(s)); m {
 	case "", ContainerFenceAuto:
 		return ContainerFenceAuto, nil
-	case ContainerFenceRequire, ContainerFenceOff:
+	case ContainerFenceRequire, ContainerFenceProxy, ContainerFenceOff:
 		return m, nil
 	default:
-		return "", fmt.Errorf("container sandbox fence %q is not one of auto, require or off", s)
+		return "", fmt.Errorf("container sandbox fence %q is not one of auto, require, proxy or off", s)
 	}
 }
 
@@ -87,6 +171,55 @@ func (c *ContainerSandboxes) OpenNetworkUnfenced(ctx context.Context) string {
 	return why
 }
 
+// FenceStatus reports the container backend's current fencing state and
+// operator remediation commands.
+func (c *ContainerSandboxes) FenceStatus(ctx context.Context) ContainerFenceStatus {
+	mode := c.cfg.Fence
+	if mode == "" {
+		mode = ContainerFenceAuto
+	}
+	on, why := c.fenceEnabled(ctx)
+	if on {
+		mechanism := "nft"
+		if mode == ContainerFenceProxy {
+			mechanism = "proxy"
+		}
+		return ContainerFenceStatus{
+			Backend:   "container",
+			Mode:      string(mode),
+			Active:    true,
+			Mechanism: mechanism,
+		}
+	}
+	return ContainerFenceStatus{
+		Backend:   "container",
+		Mode:      string(mode),
+		Active:    false,
+		Mechanism: "none",
+		Reason:    why,
+		Remediation: &ContainerFenceRemediation{
+			ProxyModeAvailable: ContainerFenceProxyAvailable,
+			ProxyFlag:          ContainerFenceProxyFlag,
+			NFTSudoersCommand:  NFTSudoersCommand(DetectedNFTPath()),
+		},
+	}
+}
+
+type containerFenceReporter interface {
+	FenceStatus(ctx context.Context) ContainerFenceStatus
+}
+
+// ContainerFenceStatusFor returns the container backend's fence status, or nil
+// when sandboxes is not a container backend reporting fence status.
+func ContainerFenceStatusFor(ctx context.Context, sandboxes Sandboxes) *ContainerFenceStatus {
+	r, ok := sandboxes.(containerFenceReporter)
+	if !ok {
+		return nil
+	}
+	st := r.FenceStatus(ctx)
+	return &st
+}
+
 // fenceEnabled reports whether this backend fences its containers, and
 // when it does not, why. Auto asks nft once whether it can be run at all
 // (`nft list tables`, with runNFT's sudo fallback) and keeps the answer:
@@ -96,6 +229,11 @@ func (c *ContainerSandboxes) OpenNetworkUnfenced(ctx context.Context) string {
 func (c *ContainerSandboxes) fenceEnabled(ctx context.Context) (bool, string) {
 	switch c.cfg.Fence {
 	case ContainerFenceRequire:
+		return true, ""
+	case ContainerFenceProxy:
+		if err := c.proxyFenceHealthy(); err != nil {
+			return false, fmt.Sprintf("this deployment's container proxy fence (-container-sandbox-fence=proxy) is unhealthy: %v", err)
+		}
 		return true, ""
 	case ContainerFenceOff:
 		return false, "this deployment runs its sandbox containers unfenced (-container-sandbox-fence=off), so they can reach grain's own host and its networks, capability servers' control planes included"
@@ -132,6 +270,9 @@ func containerChain(container string) string {
 // container's bridge port alike. Every failure is returned, and the
 // caller does not hand the container over.
 func (c *ContainerSandboxes) fence(ctx context.Context, container string) error {
+	if c.cfg.Fence == ContainerFenceProxy {
+		return nil
+	}
 	if on, _ := c.fenceEnabled(ctx); !on {
 		return nil
 	}
@@ -182,6 +323,10 @@ func (c *ContainerSandboxes) fence(ctx context.Context, container string) error 
 // jumps from addresses and ports the next fence clears before it
 // installs its own.
 func (c *ContainerSandboxes) unfence(ctx context.Context, container string) {
+	if c.cfg.Fence == ContainerFenceProxy {
+		c.stopProxySession(container)
+		return
+	}
 	if on, _ := c.fenceEnabled(ctx); !on {
 		return
 	}

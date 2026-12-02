@@ -488,6 +488,12 @@ type Config struct {
 	// Logs above already gives the System pane it now sits alongside
 	// (bwsalmon/agents#536).
 	Sandboxes SandboxHealth
+	// ContainerFence, when set, reports the running container backend's
+	// fencing status and remediation instructions for GET /api/settings and
+	// GET /api/sandboxes (#ENV-16). Nil falls back to Config.Sandboxes if it
+	// implements ContainerFence, or omits containerFence on non-container
+	// backends.
+	ContainerFence func(ctx context.Context) *ContainerFenceStatus
 	// SandboxImage, when set, is which container image those sandboxes
 	// are created from and which one this build of grain was stamped for
 	// -- reported in the same pane's host section, since a deployment

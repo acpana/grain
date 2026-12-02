@@ -174,6 +174,68 @@ func TestGuestForwarderEndToEnd(t *testing.T) {
 	}
 }
 
+// TestGuestForwarderSupportsUnixSocketRelay verifies that GuestForwarder can
+// dial a Unix domain socket relay directly (unix:/path/to.sock), in addition to
+// direct IPv4 loopback targets used inside --network none containers (#ENV-17).
+func TestGuestForwarderSupportsUnixSocketRelay(t *testing.T) {
+	needProc(t)
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("no python3 to run the guest forwarder")
+	}
+	hostPort := echoListener(t)
+	relay := NewRelay()
+	sockDir, err := os.MkdirTemp("", "gr-pfu-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "relay.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &httptest.Server{Listener: ln, Config: httptest.NewUnstartedServer(relay).Config}
+	srv.Start()
+	defer srv.Close()
+
+	f, err := relay.Open(context.Background(), hostPort, Service{PID: os.Getpid()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	script := filepath.Join(sockDir, "forwarder.py")
+	tokenFile := filepath.Join(sockDir, "token")
+	if err := os.WriteFile(script, []byte(GuestForwarder), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tokenFile, []byte(f.Token()+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sandboxPort := freePort(t)
+	out, err := exec.Command("python3", script, strconv.Itoa(sandboxPort), "unix:"+sockPath, "0", tokenFile).CombinedOutput()
+	if err != nil {
+		t.Fatalf("forwarder over unix socket did not start: %v: %s", err, out)
+	}
+	t.Cleanup(func() {
+		if pid, err := ListenerOwner(sandboxPort); err == nil && pid != os.Getpid() {
+			syscall.Kill(pid, syscall.SIGKILL)
+		}
+	})
+
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(sandboxPort)), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(10 * time.Second))
+	_, _ = io.WriteString(conn, "unix relay ping\n")
+	line, err := bufio.NewReader(conn).ReadString('\n')
+	if err != nil || line != "unix relay ping\n" {
+		t.Fatalf("echo through unix relay = %q, %v", line, err)
+	}
+}
+
 func freePort(t *testing.T) int {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")

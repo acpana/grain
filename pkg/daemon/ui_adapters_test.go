@@ -17,6 +17,10 @@ package daemon_test
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -24,6 +28,7 @@ import (
 	"github.com/ai-on-gke/grain/pkg/daemon"
 	"github.com/ai-on-gke/grain/pkg/model"
 	"github.com/ai-on-gke/grain/pkg/orchestrator"
+	"github.com/ai-on-gke/grain/pkg/ui"
 )
 
 // fixedHealthSandboxes is an orchestrator.Sandboxes whose Health is
@@ -114,6 +119,102 @@ func TestSandboxHealthAdapterCarriesNetworkIsolation(t *testing.T) {
 	} {
 		if got := (daemon.SandboxHealthAdapter{Inner: tc.inner}).IsolatesNetwork(); got != tc.want {
 			t.Errorf("%s: IsolatesNetwork() = %v, want %v", name, got, tc.want)
+		}
+	}
+}
+
+func TestSandboxHealthAdapterCarriesContainerFenceStatus(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// Unfenced container backend (-container-sandbox-fence=off).
+	unfenced := orchestrator.NewContainerSandboxes(orchestrator.ContainerConfig{
+		Fence: orchestrator.ContainerFenceOff,
+	})
+	gotUnfenced := (daemon.SandboxHealthAdapter{Inner: unfenced}).ContainerFence(ctx)
+	if gotUnfenced == nil {
+		t.Fatal("ContainerFence(off) = nil, want status")
+	}
+	if gotUnfenced.Backend != "container" || gotUnfenced.Mode != "off" || gotUnfenced.Active || gotUnfenced.Mechanism != "none" {
+		t.Errorf("ContainerFence(off) = %+v, want inactive none status", gotUnfenced)
+	}
+	if !strings.Contains(gotUnfenced.Reason, "-container-sandbox-fence=off") {
+		t.Errorf("ContainerFence(off).Reason = %q, want mention of -container-sandbox-fence=off", gotUnfenced.Reason)
+	}
+	if gotUnfenced.Remediation == nil || !gotUnfenced.Remediation.ProxyModeAvailable || gotUnfenced.Remediation.ProxyFlag != orchestrator.ContainerFenceProxyFlag || !strings.Contains(gotUnfenced.Remediation.NFTSudoersCommand, "/etc/sudoers.d/grain-workstation-nft") {
+		t.Errorf("ContainerFence(off).Remediation = %+v, want sudoers + available proxyFlag remediation", gotUnfenced.Remediation)
+	}
+
+	// Fenced container backend (-container-sandbox-fence=require).
+	fenced := orchestrator.NewContainerSandboxes(orchestrator.ContainerConfig{
+		Fence: orchestrator.ContainerFenceRequire,
+	})
+	gotFenced := (daemon.SandboxHealthAdapter{Inner: fenced}).ContainerFence(ctx)
+	if gotFenced == nil || !gotFenced.Active || gotFenced.Mode != "require" || gotFenced.Mechanism != "nft" || gotFenced.Remediation != nil {
+		t.Errorf("ContainerFence(require) = %+v, want active nft status with no remediation", gotFenced)
+	}
+
+	// Rootless proxy-fenced container backend (-container-sandbox-fence=proxy).
+	proxyDir, err := os.MkdirTemp("", "gr-uia-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(proxyDir) })
+	proxyFenced := orchestrator.NewContainerSandboxes(orchestrator.ContainerConfig{
+		Fence:          orchestrator.ContainerFenceProxy,
+		ProxySocketDir: filepath.Join(proxyDir, "net"),
+	})
+	proxyAdapter := daemon.SandboxHealthAdapter{Inner: proxyFenced}
+	if !proxyAdapter.IsolatesNetwork() {
+		t.Error("SandboxHealthAdapter(proxy).IsolatesNetwork() = false, want true")
+	}
+	gotProxy := proxyAdapter.ContainerFence(ctx)
+	if gotProxy == nil || !gotProxy.Active || gotProxy.Mode != "proxy" || gotProxy.Mechanism != "proxy" || gotProxy.Remediation != nil {
+		t.Errorf("ContainerFence(proxy) = %+v, want active proxy status with no remediation", gotProxy)
+	}
+
+	// Non-container backends return nil.
+	for name, inner := range map[string]orchestrator.Sandboxes{
+		"nil":     nil,
+		"granule": orchestrator.NewGranuleSandboxes(orchestrator.GranuleConfig{}),
+		"host":    orchestrator.NewHostSandboxes(t.TempDir()),
+	} {
+		if got := (daemon.SandboxHealthAdapter{Inner: inner}).ContainerFence(ctx); got != nil {
+			t.Errorf("%s: ContainerFence() = %+v, want nil", name, got)
+		}
+	}
+
+	// End-to-end HTTP wiring through ui.NewServer for both GET /api/settings
+	// and GET /api/sandboxes.
+	store, db, err := daemon.OpenStore("", "", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	adapter := daemon.SandboxHealthAdapter{Inner: unfenced}
+	const testToken = "test-access-code"
+	srv := ui.NewServer(ui.Config{
+		Actor:          ui.DefaultActor("tester"),
+		LocalAPIToken:  testToken,
+		Sandboxes:      adapter,
+		ContainerFence: adapter.ContainerFence,
+	}, store)
+	for _, path := range []string{"/api/settings", "/api/sandboxes"} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Authorization", "Bearer "+testToken)
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: %d %s", path, rec.Code, rec.Body.String())
+		}
+		var payload struct {
+			ContainerFence *ui.ContainerFenceStatus `json:"containerFence"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+			t.Fatalf("GET %s: decode: %v", path, err)
+		}
+		if payload.ContainerFence == nil || payload.ContainerFence.Active || payload.ContainerFence.Backend != "container" || payload.ContainerFence.Mode != "off" || payload.ContainerFence.Remediation == nil {
+			t.Errorf("GET %s: containerFence = %+v, want unfenced container status with remediation", path, payload.ContainerFence)
 		}
 	}
 }

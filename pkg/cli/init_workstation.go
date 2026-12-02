@@ -60,7 +60,6 @@ import (
 	"github.com/ai-on-gke/grain/pkg/model"
 	"github.com/ai-on-gke/grain/pkg/orchestrator"
 	"github.com/ai-on-gke/grain/pkg/policy"
-	"github.com/ai-on-gke/grain/pkg/ui"
 )
 
 const initWorkstationUsage = `usage: grain init workstation [flags]
@@ -89,6 +88,13 @@ type workstationEnv struct {
 	Getenv func(string) string
 	// KVM reports whether /dev/kvm is there and usable by this account.
 	KVM func() bool
+	// ProbeNFT checks whether this process can run host nftables commands
+	// (directly or via passwordless sudo) to fence container sandboxes.
+	ProbeNFT func(ctx context.Context) error
+	// NFTPath returns the host nft binary path (or default path) for
+	// remediation instructions; nil falls back to LookPath("nft") and
+	// orchestrator.DefaultNFTPath.
+	NFTPath func() string
 	// SetNetwork waits for the daemon just started at base to answer,
 	// then makes network its sandbox network default.
 	SetNetwork func(ctx context.Context, base, network string) error
@@ -125,6 +131,8 @@ func hostWorkstationEnv() workstationEnv {
 			f.Close()
 			return true
 		},
+		ProbeNFT:   orchestrator.ProbeNFT,
+		NFTPath:    orchestrator.DetectedNFTPath,
 		SetNetwork: setWorkstationNetwork,
 	}
 }
@@ -140,10 +148,13 @@ type workstationOptions struct {
 	// ContainerGitProxyHost is the address container sandboxes reach
 	// the daemon at; only with SandboxBackend container.
 	ContainerGitProxyHost string
-	ModelBackend          string // claude, codex or agy
-	UIAddr                string
-	GrainBinary           string
-	Path                  string // the PATH daemon.sh runs the daemon with
+	// ContainerFence is an optional explicit -container-sandbox-fence value
+	// for container sandboxes; empty leaves the daemon's default (auto).
+	ContainerFence orchestrator.ContainerFenceMode
+	ModelBackend   string // claude, codex or agy
+	UIAddr         string
+	GrainBinary    string
+	Path           string // the PATH daemon.sh runs the daemon with
 }
 
 // sandboxChoice is detectSandboxBackend's answer and why.
@@ -320,7 +331,12 @@ func workstationDaemonArgs(o workstationOptions) []string {
 		"-model-backend", o.ModelBackend,
 	}
 	if o.SandboxBackend == string(model.SandboxBackendContainer) {
-		args = append(args, "-container-git-proxy-host", o.ContainerGitProxyHost)
+		if o.ContainerGitProxyHost != "" {
+			args = append(args, "-container-git-proxy-host", o.ContainerGitProxyHost)
+		}
+		if o.ContainerFence != "" {
+			args = append(args, "-container-sandbox-fence", string(o.ContainerFence))
+		}
 	}
 	if o.SandboxBackend == string(model.SandboxBackendHost) {
 		args = append(args, "-sandbox-dir", filepath.Join(o.DataDir, "sandboxes"))
@@ -448,6 +464,7 @@ func runInitWorkstation(ctx context.Context, args []string, stdin io.Reader, out
 	sandboxBackend := fs.String("sandbox-backend", "", "container, granule or host (default: the strongest this machine runs)")
 	containerProxyHost := fs.String("container-git-proxy-host", "", "with container sandboxes, the address a sandbox container reaches "+
 		"this host at (default: the gateway of docker network "+orchestrator.DefaultContainerNetwork+", which this creates if it is missing)")
+	containerFence := fs.String("container-sandbox-fence", "", "with container sandboxes, how sandboxes are fenced off from this host: auto (default), require, proxy or off")
 	modelBackend := fs.String("model-backend", "", "claude, codex or agy (default: the first on PATH)")
 	uiAddr := fs.String("ui-addr", "127.0.0.1:4242", "the address the UI and API listen on")
 	githubTokenFile := fs.String("github-token-file", "", "a file holding a GitHub token, stored narrowed to -repo's repositories")
@@ -540,8 +557,15 @@ func runInitWorkstation(ctx context.Context, args []string, stdin io.Reader, out
 	}
 	o.SandboxBackend = choice.Backend
 	if o.SandboxBackend == string(model.SandboxBackendContainer) {
+		if set["container-sandbox-fence"] {
+			mode, err := orchestrator.ParseContainerFenceMode(*containerFence)
+			if err != nil {
+				return fmt.Errorf("-container-sandbox-fence: %w", err)
+			}
+			o.ContainerFence = mode
+		}
 		o.ContainerGitProxyHost = strings.TrimSpace(*containerProxyHost)
-		if o.ContainerGitProxyHost == "" {
+		if o.ContainerGitProxyHost == "" && o.ContainerFence != orchestrator.ContainerFenceProxy {
 			gw, err := orchestrator.DefaultContainerNetworkGateway(ctx, func(ctx context.Context, args ...string) (string, error) {
 				return env.Output(ctx, "docker", args...)
 			})
@@ -555,6 +579,8 @@ func runInitWorkstation(ctx context.Context, args []string, stdin io.Reader, out
 		}
 	} else if set["container-git-proxy-host"] {
 		return fmt.Errorf("-container-git-proxy-host is for container sandboxes, not -sandbox-backend=%s", o.SandboxBackend)
+	} else if set["container-sandbox-fence"] {
+		return fmt.Errorf("-container-sandbox-fence is for container sandboxes, not -sandbox-backend=%s", o.SandboxBackend)
 	}
 
 	o.Network = *network
@@ -681,6 +707,7 @@ func runInitWorkstation(ctx context.Context, args []string, stdin io.Reader, out
 	fmt.Fprintf(out, "Point the grain CLI at it (add this to your shell's profile):\n  export %s=%s\n", dataDirEnvVar, shellQuote(o.DataDir))
 	fmt.Fprintf(out, "Then open http://%s, add a model connection under Settings, and file a task:\n"+
 		"  grain create -title \"Say hello\" -approve\n", o.UIAddr)
+	warnWorkstationContainerFence(ctx, out, env, o)
 	return nil
 }
 
@@ -754,41 +781,4 @@ func writeWorkstationGitHubToken(o workstationOptions, tokenFile string) error {
 	}
 	defer db.Close()
 	return importConnections(context.Background(), store, o.DataDir, seed, io.Discard)
-}
-
-func startWorkstationService(ctx context.Context, env workstationEnv) error {
-	if _, err := env.LookPath("systemctl"); err != nil {
-		return errors.New("no systemctl on PATH")
-	}
-	for _, args := range [][]string{
-		{"--user", "daemon-reload"},
-		{"--user", "enable", "--now", "grain.service"},
-	} {
-		c, cancel := context.WithTimeout(ctx, time.Minute)
-		err := env.Run(c, "systemctl", args...)
-		cancel()
-		if err != nil {
-			return fmt.Errorf("systemctl %s: %w", strings.Join(args, " "), err)
-		}
-	}
-	return nil
-}
-
-// setWorkstationNetwork waits for the daemon at base to answer, then
-// makes network its sandbox network default.
-func setWorkstationNetwork(ctx context.Context, base, network string) error {
-	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
-	defer cancel()
-	client := ui.NewHTTPClient(base)
-	for {
-		_, err := client.UpdateSettings(ctx, ui.UpdateSettingsRequest{NetworkAccess: &network})
-		if err == nil {
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return err
-		case <-time.After(2 * time.Second):
-		}
-	}
 }

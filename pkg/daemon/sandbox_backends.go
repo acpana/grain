@@ -30,6 +30,7 @@ import (
 	"github.com/ai-on-gke/grain/pkg/mcp"
 	"github.com/ai-on-gke/grain/pkg/model"
 	"github.com/ai-on-gke/grain/pkg/objectstore"
+	"github.com/ai-on-gke/grain/pkg/orchestrator"
 	"github.com/ai-on-gke/grain/pkg/ui"
 	"github.com/ai-on-gke/grain/pkg/version"
 )
@@ -359,7 +360,7 @@ func CheckSandboxBackend(cfg Config, local bool) error {
 func (c Config) hasStartupSandboxPlumbing() bool {
 	return c.DisableNativeSandboxes ||
 		(c.HostSandboxes && c.SandboxDir != "") ||
-		(c.ContainerImage != "" && c.ContainerGitProxyHost != "" && c.RunHostImage == "") ||
+		(c.ContainerImage != "" && (c.ContainerGitProxyHost != "" || c.ContainerFence == orchestrator.ContainerFenceProxy) && c.RunHostImage == "") ||
 		(c.GranuleSSHUser != "" && c.GranuleWorkspace != "" && c.GranuleGitProxyHost != "") ||
 		(c.K8sWorkspace != "" && c.K8sGitProxyHost != "")
 }
@@ -701,11 +702,11 @@ func (c Config) sandboxBackendAvailability(backend model.SandboxBackend) (bool, 
 			return false, "not available when run hosts (-run-host-image) are enabled"
 		}
 		switch {
-		case c.ContainerImage == "" && c.ContainerGitProxyHost == "":
+		case c.ContainerImage == "" && c.ContainerGitProxyHost == "" && c.ContainerFence != orchestrator.ContainerFenceProxy:
 			return false, "needs a container image and a git proxy host"
 		case c.ContainerImage == "":
 			return false, "needs a container image (-container-sandbox-image)"
-		case c.ContainerGitProxyHost == "":
+		case c.ContainerGitProxyHost == "" && c.ContainerFence != orchestrator.ContainerFenceProxy:
 			return false, "needs a git proxy host (-container-git-proxy-host)"
 		default:
 			return true, ""
@@ -814,6 +815,9 @@ func SandboxAdvertiseHost(cfg Config) string {
 		return EffectiveK8sGitProxyHost(cfg)
 	}
 	if cfg.ContainerSandboxes {
+		if cfg.ContainerFence == orchestrator.ContainerFenceProxy {
+			return "127.0.0.1"
+		}
 		return cfg.ContainerGitProxyHost
 	}
 	if cfg.HostSandboxes {

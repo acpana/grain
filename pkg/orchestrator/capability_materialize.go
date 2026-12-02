@@ -214,6 +214,14 @@ type sandboxChannelPortForwarder interface {
 	ForwardCapabilityPort(ctx context.Context, sandboxPort int, serve func(context.Context, net.Conn)) error
 }
 
+// sandboxRelayHostOverrider is implemented by a Sandbox whose guest reaches
+// the capability port relay at a sandbox-local address (such as 127.0.0.1
+// inside a --network none ContainerFenceProxy container) rather than the
+// advertised relay host.
+type sandboxRelayHostOverrider interface {
+	PortForwardRelayHost() string
+}
+
 type sandboxBatchFilePlacer interface {
 	UsesBatchPlacement() bool
 	PlaceFilesBatch(ctx context.Context, files []sandbox.FileUpload) error
@@ -441,13 +449,19 @@ func (m *passMaterialization) startForwarders(ctx context.Context, sb Sandbox, c
 	if err := placeInSandbox(ctx, sb, commander, protocol.Placement{Path: script, Mode: "0600", Content: portforward.GuestForwarder}); err != nil {
 		return fmt.Errorf("placing the capability port forwarder: %w", err)
 	}
+	relayHost := m.relayHost
+	if rh, ok := sb.(sandboxRelayHostOverrider); ok {
+		if override := rh.PortForwardRelayHost(); override != "" {
+			relayHost = override
+		}
+	}
 	for _, f := range forwards {
 		tokenFile := fmt.Sprintf("%s/%d.token", capabilityPortsDir, f.sandboxPort)
 		if err := placeInSandbox(ctx, sb, commander, protocol.Placement{Path: tokenFile, Mode: "0600", Content: f.forward.Token()}); err != nil {
 			return fmt.Errorf("placing the token of the forward to sandbox port %d: %w", f.sandboxPort, err)
 		}
 		_, stderr, code := commander.RunInSandbox(ctx, []string{"python3", script,
-			strconv.Itoa(f.sandboxPort), m.relayHost, strconv.Itoa(m.relayPort), tokenFile}, "")
+			strconv.Itoa(f.sandboxPort), relayHost, strconv.Itoa(m.relayPort), tokenFile}, "")
 		if code != 0 {
 			return fmt.Errorf("forwarding sandbox port %d to host_port %d: the guest forwarder (python3) did not start: %s",
 				f.sandboxPort, f.forward.HostPort(), guestCommandDetail(stderr, code))
@@ -550,19 +564,28 @@ func placeInSandbox(ctx context.Context, sandbox Sandbox, commander SandboxComma
 }
 
 // setupScript runs $1 as §5.5.3 says: in the root working directory $3,
-// with nothing of grain's environment (env -i: HOME, the default PATH and
-// the user's own names only), stdin closed, under timeout $2 seconds,
+// with nothing of grain's environment (env -i: HOME, the sandbox's own PATH
+// falling back to the standard POSIX default, the user's own names, and any
+// non-empty standard proxy variables HTTP_PROXY, HTTPS_PROXY, http_proxy,
+// https_proxy, NO_PROXY, no_proxy), stdin closed, under timeout $2 seconds,
 // printing the last 64 KiB of its output and exiting with its status
 // (124 for a timeout, 126 for a path that is not an executable file).
 const setupScript = `path=$1 secs=$2 root=$3 tail=$4
+PATH=${PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}
 if [ ! -f "$path" ] || [ ! -x "$path" ]; then
   echo "$path is not an executable regular file" >&2
   exit 126
 fi
 mkdir -p "$root" && cd "$root" || exit 125
 out=$(mktemp) || exit 125
-env -i HOME=/home/debian USER=debian LOGNAME=debian PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-  timeout -k 10 "$secs" "$path" </dev/null >"$out" 2>&1
+set -- HOME=/home/debian USER=debian LOGNAME=debian "PATH=$PATH"
+if [ -n "${HTTP_PROXY:-}" ]; then set -- "$@" "HTTP_PROXY=$HTTP_PROXY"; fi
+if [ -n "${HTTPS_PROXY:-}" ]; then set -- "$@" "HTTPS_PROXY=$HTTPS_PROXY"; fi
+if [ -n "${http_proxy:-}" ]; then set -- "$@" "http_proxy=$http_proxy"; fi
+if [ -n "${https_proxy:-}" ]; then set -- "$@" "https_proxy=$https_proxy"; fi
+if [ -n "${NO_PROXY:-}" ]; then set -- "$@" "NO_PROXY=$NO_PROXY"; fi
+if [ -n "${no_proxy:-}" ]; then set -- "$@" "no_proxy=$no_proxy"; fi
+env -i "$@" timeout -k 10 "$secs" "$path" </dev/null >"$out" 2>&1
 rc=$?
 tail -c "$tail" "$out"
 rm -f "$out"

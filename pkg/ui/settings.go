@@ -131,6 +131,10 @@ type Settings struct {
 	SandboxBackend        string                       `json:"sandboxBackend"`
 	SandboxBackends       []string                     `json:"sandboxBackends"`
 	SandboxBackendOptions []model.SandboxBackendOption `json:"sandboxBackendOptions"`
+	// ContainerFence reports whether the running container sandbox backend is
+	// fenced off from the host and its networks, and how to enable fencing
+	// when inactive. Omitted on non-container backends.
+	ContainerFence *ContainerFenceStatus `json:"containerFence,omitempty"`
 	// SandboxCPUs, SandboxMemoryMB and SandboxDiskGB
 	// (bwsalmon/agents#534, grain/task-41) are the deployment-wide
 	// default shape a granule-managed sandbox VM is created with --
@@ -1118,6 +1122,7 @@ func (c *Client) settingsFrom(ctx context.Context, cfg model.Config, repoConfigs
 		SandboxBackend:         string(cfg.SandboxBackend),
 		SandboxBackends:        c.sandboxBackendNames(),
 		SandboxBackendOptions:  c.sandboxBackendOptions(),
+		ContainerFence:         c.containerFenceStatus(ctx),
 		SandboxCPUs:            cfg.SandboxCPUs,
 		SandboxMemoryMB:        cfg.SandboxMemoryMB,
 		SandboxDiskGB:          cfg.SandboxDiskGB,
@@ -1434,6 +1439,7 @@ func (c *Client) GetSettings(ctx context.Context) (Settings, error) {
 			SandboxBackend:                 c.runningSandboxBackend(),
 			SandboxBackends:                c.sandboxBackendNames(),
 			SandboxBackendOptions:          c.sandboxBackendOptions(),
+			ContainerFence:                 c.containerFenceStatus(ctx),
 			SandboxCPUsDefault:             granule.DefaultCPUs,
 			SandboxMemoryMBDefault:         granule.DefaultMemoryMB,
 			SandboxDiskGBDefault:           granule.DefaultDiskGB,

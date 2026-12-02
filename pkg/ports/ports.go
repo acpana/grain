@@ -55,6 +55,11 @@ const (
 // two equal.
 const SandboxAccess = 4244
 
+// ContainerEgressProxy is the default container-loopback port where
+// -container-sandbox-fence=proxy exposes the host-side HTTP/HTTPS
+// CONNECT egress proxy inside each --network none container.
+const ContainerEgressProxy = 4245
+
 // 4251-4259: built-in capability servers' loopback data planes.
 const (
 	BuiltinCapabilityMin = 4251

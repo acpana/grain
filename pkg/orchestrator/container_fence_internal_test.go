@@ -182,8 +182,13 @@ func TestContainerFenceUnfencedHosts(t *testing.T) {
 }
 
 func TestParseContainerFenceMode(t *testing.T) {
-	for in, want := range map[string]ContainerFenceMode{"": ContainerFenceAuto, "auto": ContainerFenceAuto,
-		"require": ContainerFenceRequire, " off ": ContainerFenceOff} {
+	for in, want := range map[string]ContainerFenceMode{
+		"":        ContainerFenceAuto,
+		"auto":    ContainerFenceAuto,
+		"require": ContainerFenceRequire,
+		"proxy":   ContainerFenceProxy,
+		" off ":   ContainerFenceOff,
+	} {
 		if got, err := ParseContainerFenceMode(in); err != nil || got != want {
 			t.Errorf("ParseContainerFenceMode(%q) = %q, %v; want %q", in, got, err, want)
 		}
@@ -191,4 +196,156 @@ func TestParseContainerFenceMode(t *testing.T) {
 	if _, err := ParseContainerFenceMode("on"); err == nil {
 		t.Error(`ParseContainerFenceMode("on") succeeded`)
 	}
+}
+
+func TestContainerFenceProbeNFT(t *testing.T) {
+	t.Run("succeeds", func(t *testing.T) {
+		calls := withHostFirewall(t,
+			func(ctx context.Context, stdin string, args ...string) ([]byte, error) { return nil, nil },
+			fixedNetworks("172.20.0.2|16|172.20.0.1|||\n"))
+		if err := ProbeNFT(t.Context()); err != nil {
+			t.Fatalf("ProbeNFT = %v, want nil", err)
+		}
+		if len(*calls) != 1 || !strings.Contains((*calls)[0], "list tables") {
+			t.Errorf("ProbeNFT calls = %q, want one `list tables` call", *calls)
+		}
+	})
+
+	t.Run("fails", func(t *testing.T) {
+		wantErr := errors.New("sudo: a password is required")
+		withHostFirewall(t,
+			func(ctx context.Context, stdin string, args ...string) ([]byte, error) { return nil, wantErr },
+			fixedNetworks("172.20.0.2|16|172.20.0.1|||\n"))
+		if err := ProbeNFT(t.Context()); !errors.Is(err, wantErr) {
+			t.Fatalf("ProbeNFT = %v, want %v", err, wantErr)
+		}
+	})
+}
+
+func TestContainerFenceDetectedNFTPathAndSudoersCommand(t *testing.T) {
+	origFind := hostFindNFTBinary
+	t.Cleanup(func() { hostFindNFTBinary = origFind })
+
+	hostFindNFTBinary = func() (string, error) { return "/sbin/nft", nil }
+	if got := DetectedNFTPath(); got != "/sbin/nft" {
+		t.Errorf("DetectedNFTPath() = %q, want /sbin/nft", got)
+	}
+
+	hostFindNFTBinary = func() (string, error) { return "", errors.New("nft binary not found") }
+	if got := DetectedNFTPath(); got != DefaultNFTPath {
+		t.Errorf("DetectedNFTPath() when missing = %q, want %q", got, DefaultNFTPath)
+	}
+
+	hostFindNFTBinary = func() (string, error) { return "/bad path/nft", nil }
+	if got := DetectedNFTPath(); got != DefaultNFTPath {
+		t.Errorf("DetectedNFTPath() for unsafe path = %q, want %q", got, DefaultNFTPath)
+	}
+
+	gotCustom := NFTSudoersCommand("/sbin/nft")
+	wantCustom := strings.Join([]string{
+		"sudo apt-get install -y nftables",
+		`printf '%s ALL=(root) NOPASSWD: /sbin/nft\n' "$USER" | sudo tee /etc/sudoers.d/grain-workstation-nft >/dev/null`,
+		"sudo chmod 0440 /etc/sudoers.d/grain-workstation-nft",
+		"systemctl --user restart grain",
+	}, "\n")
+	if gotCustom != wantCustom {
+		t.Errorf("NFTSudoersCommand(/sbin/nft) =\n%s\nwant:\n%s", gotCustom, wantCustom)
+	}
+
+	gotDefault := NFTSudoersCommand("")
+	if !strings.Contains(gotDefault, "NOPASSWD: /usr/sbin/nft\\n") {
+		t.Errorf("NFTSudoersCommand(\"\") did not default to /usr/sbin/nft:\n%s", gotDefault)
+	}
+}
+
+func TestContainerFenceStatus(t *testing.T) {
+	origFind := hostFindNFTBinary
+	t.Cleanup(func() { hostFindNFTBinary = origFind })
+	hostFindNFTBinary = func() (string, error) { return "/sbin/nft", nil }
+
+	t.Run("auto fenced", func(t *testing.T) {
+		withHostFirewall(t,
+			func(ctx context.Context, stdin string, args ...string) ([]byte, error) { return nil, nil },
+			fixedNetworks("172.20.0.2|16|172.20.0.1|||\n"))
+		c := NewContainerSandboxes(ContainerConfig{Image: "img", Workspace: "/w"})
+		st := ContainerFenceStatusFor(t.Context(), c)
+		if st == nil {
+			t.Fatal("ContainerFenceStatusFor = nil, want status")
+		}
+		if st.Backend != "container" || st.Mode != "auto" || !st.Active || st.Mechanism != "nft" || st.Reason != "" || st.Remediation != nil {
+			t.Errorf("FenceStatus = %+v, want active nft status with no remediation", st)
+		}
+	})
+
+	t.Run("auto unfenced", func(t *testing.T) {
+		withHostFirewall(t,
+			func(ctx context.Context, stdin string, args ...string) ([]byte, error) {
+				return nil, errors.New("sudo: a password is required")
+			},
+			fixedNetworks("172.20.0.2|16|172.20.0.1|||\n"))
+		c := NewContainerSandboxes(ContainerConfig{Image: "img", Workspace: "/w"})
+		st := c.FenceStatus(t.Context())
+		if st.Backend != "container" || st.Mode != "auto" || st.Active || st.Mechanism != "none" {
+			t.Fatalf("FenceStatus = %+v, want inactive none status", st)
+		}
+		if !strings.Contains(st.Reason, "cannot run nft") {
+			t.Errorf("Reason = %q, want mention of cannot run nft", st.Reason)
+		}
+		if st.Remediation == nil {
+			t.Fatal("Remediation = nil, want remediation guidance")
+		}
+		if st.Remediation.ProxyModeAvailable != ContainerFenceProxyAvailable {
+			t.Errorf("ProxyModeAvailable = %v, want %v", st.Remediation.ProxyModeAvailable, ContainerFenceProxyAvailable)
+		}
+		if st.Remediation.ProxyFlag != ContainerFenceProxyFlag {
+			t.Errorf("ProxyFlag = %q, want %q", st.Remediation.ProxyFlag, ContainerFenceProxyFlag)
+		}
+		if !strings.Contains(st.Remediation.NFTSudoersCommand, "NOPASSWD: /sbin/nft\\n") {
+			t.Errorf("NFTSudoersCommand = %q, want detected /sbin/nft path", st.Remediation.NFTSudoersCommand)
+		}
+	})
+
+	t.Run("off", func(t *testing.T) {
+		calls := withHostFirewall(t,
+			func(ctx context.Context, stdin string, args ...string) ([]byte, error) { return nil, nil },
+			fixedNetworks("172.20.0.2|16|172.20.0.1|||\n"))
+		c := NewContainerSandboxes(ContainerConfig{Image: "img", Workspace: "/w", Fence: ContainerFenceOff})
+		st := c.FenceStatus(t.Context())
+		if st.Active || st.Mode != "off" || st.Mechanism != "none" || !strings.Contains(st.Reason, "-container-sandbox-fence=off") || st.Remediation == nil {
+			t.Errorf("FenceStatus(off) = %+v, want inactive off status with remediation", st)
+		}
+		if len(*calls) != 0 {
+			t.Errorf("off mode ran nft: %q", *calls)
+		}
+	})
+
+	t.Run("require", func(t *testing.T) {
+		c := NewContainerSandboxes(ContainerConfig{Image: "img", Workspace: "/w", Fence: ContainerFenceRequire})
+		st := c.FenceStatus(t.Context())
+		if !st.Active || st.Mode != "require" || st.Mechanism != "nft" || st.Remediation != nil {
+			t.Errorf("FenceStatus(require) = %+v, want active require nft status", st)
+		}
+	})
+
+	t.Run("proxy", func(t *testing.T) {
+		root, err := os.MkdirTemp("", "gr-st-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(root) })
+		c := NewContainerSandboxes(ContainerConfig{Image: "img", Workspace: "/w", Fence: ContainerFenceProxy, ProxySocketDir: filepath.Join(root, "net")})
+		st := c.FenceStatus(t.Context())
+		if !st.Active || st.Mode != "proxy" || st.Mechanism != "proxy" || st.Remediation != nil {
+			t.Errorf("FenceStatus(proxy) = %+v, want active proxy status", st)
+		}
+	})
+
+	t.Run("non-container returns nil", func(t *testing.T) {
+		if st := ContainerFenceStatusFor(t.Context(), NewHostSandboxes(t.TempDir())); st != nil {
+			t.Errorf("ContainerFenceStatusFor(host) = %+v, want nil", st)
+		}
+		if st := ContainerFenceStatusFor(t.Context(), nil); st != nil {
+			t.Errorf("ContainerFenceStatusFor(nil) = %+v, want nil", st)
+		}
+	})
 }

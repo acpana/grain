@@ -63,11 +63,31 @@ def pipe(a, b):
         b.shutdown(socket.SHUT_WR)
     except OSError:
         pass
+def connect_relay():
+    if host.startswith("unix:"):
+        u = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        u.settimeout(30)
+        u.connect(host[5:])
+        return u, "localhost"
+    if rport == 0 and host.startswith("/"):
+        u = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        u.settimeout(30)
+        u.connect(host)
+        return u, "localhost"
+    try:
+        socket.inet_aton(host)
+        u = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        u.settimeout(30)
+        u.connect((host, rport))
+        return u, host
+    except OSError:
+        pass
+    return socket.create_connection((host, rport), timeout=30), host
 def serve(c):
     try:
-        u = socket.create_connection((host, rport), timeout=30)
+        u, req_host = connect_relay()
         u.sendall(("GET ` + Path + ` HTTP/1.1\r\nHost: %s\r\nAuthorization: Bearer %s\r\n"
-                   "Connection: Upgrade\r\nUpgrade: ` + UpgradeProtocol + `\r\n\r\n" % (host, token)).encode())
+                   "Connection: Upgrade\r\nUpgrade: ` + UpgradeProtocol + `\r\n\r\n" % (req_host, token)).encode())
         head = b""
         while not head.endswith(b"\r\n\r\n"):
             d = u.recv(1)

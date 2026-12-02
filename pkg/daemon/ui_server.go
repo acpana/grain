@@ -345,6 +345,10 @@ func startUIServer(cfg Config, uiLn net.Listener, store *model.Store, db *sql.DB
 			provisionedSAs = append(provisionedSAs, daemonSA)
 		}
 	}
+	sandboxAdapter := SandboxHealthAdapter{
+		Inner:  sandboxes,
+		Limits: func() model.Limits { return live.Current().Limits() },
+	}
 	uiCfg := ui.Config{
 		Actor:                      ui.DefaultActor(ActorID(cfg.Actor)),
 		LocalAPIToken:              localAPIToken,
@@ -529,10 +533,8 @@ func startUIServer(cfg Config, uiLn net.Listener, store *model.Store, db *sql.DB
 		// not the interface ui.Config.Sandboxes actually names, since ui
 		// does not import pkg/orchestrator (see ui/sandbox_health.go's own
 		// doc comment). The sandbox health pane (bwsalmon/agents#536).
-		Sandboxes: SandboxHealthAdapter{
-			Inner:  sandboxes,
-			Limits: func() model.Limits { return live.Current().Limits() },
-		},
+		Sandboxes:      sandboxAdapter,
+		ContainerFence: sandboxAdapter.ContainerFence,
 		// And which image those sandboxes are created from, beside the
 		// one this build is stamped for: a pane is where an operator
 		// looks when a sandbox is behaving like an older commit's, and

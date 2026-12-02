@@ -82,6 +82,31 @@ func (a SandboxHealthAdapter) IsolatesNetwork() bool {
 	return ok && iso.IsolatesNetwork()
 }
 
+// ContainerFence reports the running container backend's fencing status and
+// remediation commands, or nil when Inner is not a container
+// backend reporting fence status.
+func (a SandboxHealthAdapter) ContainerFence(ctx context.Context) *ui.ContainerFenceStatus {
+	st := orchestrator.ContainerFenceStatusFor(ctx, a.Inner)
+	if st == nil {
+		return nil
+	}
+	out := &ui.ContainerFenceStatus{
+		Backend:   st.Backend,
+		Mode:      st.Mode,
+		Active:    st.Active,
+		Mechanism: st.Mechanism,
+		Reason:    st.Reason,
+	}
+	if st.Remediation != nil {
+		out.Remediation = &ui.ContainerFenceRemediation{
+			ProxyModeAvailable: st.Remediation.ProxyModeAvailable,
+			ProxyFlag:          st.Remediation.ProxyFlag,
+			NFTSudoersCommand:  st.Remediation.NFTSudoersCommand,
+		}
+	}
+	return out
+}
+
 func (a SandboxHealthAdapter) Health(ctx context.Context) []ui.SandboxSnapshot {
 	reporter, ok := a.Inner.(interface {
 		Health(context.Context) []orchestrator.SandboxHealth

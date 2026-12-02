@@ -24,6 +24,7 @@ import (
 	"github.com/ai-on-gke/grain/pkg/hostd"
 	"github.com/ai-on-gke/grain/pkg/model"
 	"github.com/ai-on-gke/grain/pkg/model/postgres"
+	"github.com/ai-on-gke/grain/pkg/orchestrator"
 	"github.com/ai-on-gke/grain/pkg/secrets"
 )
 
@@ -116,7 +117,7 @@ func CheckDaemonFlags(cfg Config, hasLocalSandboxes bool, checkPackageCache func
 		if cfg.ContainerImage == "" {
 			return errors.New("-container-sandbox-image is required with -container-sandboxes")
 		}
-		if cfg.ContainerGitProxyHost == "" {
+		if cfg.ContainerGitProxyHost == "" && cfg.ContainerFence != orchestrator.ContainerFenceProxy {
 			return errors.New("-container-git-proxy-host is required with -container-sandboxes")
 		}
 	}

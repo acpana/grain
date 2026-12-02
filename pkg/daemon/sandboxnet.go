@@ -339,9 +339,11 @@ func (d *Direct) AdvertiseVia(host string, names []string) error {
 func (d *Direct) Host() string { return d.advertise }
 
 // bindHost is loopback when no address has to be reachable from outside
-// this process's network namespace, and the wildcard when one does.
+// this process's network namespace (including loopback-advertised fabrics
+// such as -container-sandbox-fence=proxy and off-cluster k8s-granule), and
+// the wildcard when an external address does.
 func (d *Direct) bindHost() string {
-	if d.advertise == "" {
+	if d.advertise == "" || d.advertise == "127.0.0.1" {
 		return "127.0.0.1"
 	}
 	return "0.0.0.0"

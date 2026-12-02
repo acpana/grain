@@ -500,6 +500,10 @@ type SandboxHealthResponse struct {
 	// backend, or a UI not colocated with one -- where the pane shows one
 	// line fewer.
 	SandboxImage *SandboxImage `json:"sandboxImage,omitempty"`
+	// ContainerFence reports the running container sandbox backend's fencing
+	// state and remediation instructions. Absent on non-container
+	// backends.
+	ContainerFence *ContainerFenceStatus `json:"containerFence,omitempty"`
 	// SandboxImageWarnings is every sandbox image setting that pins
 	// grain's stock sandbox image at another build than this daemon's
 	// (Client.staleSandboxImagePins) -- a pin SandboxImage above cannot
@@ -1111,6 +1115,7 @@ func (s *Server) handleGetSandboxHealth(w http.ResponseWriter, r *http.Request) 
 	}
 	// The same goes for a stale sandbox image pin: it is in the settings,
 	// and says so whether or not a pool is wired to report on.
+	containerFence := s.tasks.containerFenceStatus(r.Context())
 	if s.tasks.Config.Sandboxes == nil && s.tasks.Config.HostStats == nil && s.tasks.Config.Daemon == nil && s.tasks.Config.StandingSandboxes == nil && s.tasks.Config.PersistentSandboxes == nil && s.tasks.Config.Overcommit == nil {
 		var daemonHealth *DaemonHealth
 		if storeSwitch != nil {
@@ -1118,6 +1123,7 @@ func (s *Server) handleGetSandboxHealth(w http.ResponseWriter, r *http.Request) 
 		}
 		writeJSON(w, http.StatusOK, SandboxHealthResponse{Enabled: false, DispatchBlocked: s.tasks.dispatchBlocked(),
 			StateRepoSync: syncFailure, HostCredentials: hostCredentials, Daemon: daemonHealth,
+			ContainerFence:       containerFence,
 			SandboxImageWarnings: s.tasks.staleSandboxImagePins(r.Context()), Counters: healthCounterSections(),
 			CapabilityServers: s.tasks.capabilityServersDown(), Hub: s.tasks.hubHealth(r.Context()),
 			TargetRepoHostWarnings: s.tasks.targetRepoHostWarnings(r.Context()),
@@ -1133,6 +1139,7 @@ func (s *Server) handleGetSandboxHealth(w http.ResponseWriter, r *http.Request) 
 		StateRepoSync:          syncFailure,
 		HostCredentials:        hostCredentials,
 		SandboxImage:           s.tasks.sandboxImage(),
+		ContainerFence:         containerFence,
 		SandboxImageWarnings:   s.tasks.staleSandboxImagePins(r.Context()),
 		SandboxGuest:           s.tasks.sandboxGuestPublishing(r.Context()),
 		BaseBranchGates:        s.tasks.baseBranchGates(r.Context()),

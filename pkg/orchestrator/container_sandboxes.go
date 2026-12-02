@@ -20,6 +20,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
+	"net/netip"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -90,11 +92,36 @@ type ContainerConfig struct {
 	// gateway and git proxy, as GranuleConfig's field of the same name;
 	// nil accepts every port there.
 	SandboxServicePorts func() []SandboxServicePort
+	// DataDir is the daemon's data directory. Under ContainerFenceProxy,
+	// per-sandbox Unix sockets live under <DataDir>/sandbox-net (mode 0700).
+	DataDir string
+	// ProxySocketDir optionally overrides <DataDir>/sandbox-net as the parent
+	// directory for ContainerFenceProxy Unix domain sockets.
+	ProxySocketDir string
+	// ProxyEgressPort is the container-loopback port where ContainerFenceProxy
+	// exposes the HTTP/HTTPS CONNECT egress proxy for model.NetworkOpen runs
+	// (default ports.ContainerEgressProxy = 4245).
+	ProxyEgressPort int
+	// ProxyServicePorts returns the host loopback TCP ports bridged into each
+	// ContainerFenceProxy container over services.sock (typically
+	// daemon.SandboxServicePorts.EndpointPorts). When nil, TCP ports from
+	// SandboxServicePorts are used.
+	ProxyServicePorts func() []int
+	// ProxyLookupIP, ProxyBlockedPrefixes, ProxyDialValidated, and
+	// ProxyServiceDial are optional hooks for unit tests exercising
+	// ContainerFenceProxy deterministically (DNS rebinding, mock public
+	// listeners, and mock host services). Production leaves them nil.
+	ProxyLookupIP        func(ctx context.Context, host string) ([]netip.Addr, error)
+	ProxyBlockedPrefixes func() ([]netip.Prefix, error)
+	ProxyDialValidated   func(ctx context.Context, network string, ip netip.Addr, port string) (net.Conn, error)
+	ProxyServiceDial     func(ctx context.Context, port int) (net.Conn, error)
 }
 
 // ContainerSandboxes builds one docker container per run and removes it
 // when the run is done. The isolation is a container's: a run shares the
-// host's kernel, and it cannot be given model.NetworkNone (see Acquire).
+// host's kernel. Under bridge-based modes it cannot be given model.NetworkNone
+// (see Acquire); under ContainerFenceProxy (--network none), model.NetworkNone
+// is supported by omitting egress.sock while retaining services.sock.
 type ContainerSandboxes struct {
 	cfg      ContainerConfig
 	netMu    sync.Mutex
@@ -114,11 +141,19 @@ type ContainerSandboxes struct {
 	fenceMu              sync.Mutex
 	fenceProbed, fenceOn bool
 	fenceWhy             string
+	// proxyMu guards live per-sandbox proxy sessions and socket-root health
+	// under ContainerFenceProxy.
+	proxyMu     sync.Mutex
+	proxies     map[string]*containerProxySession
+	proxyRootOK bool
+	// rootRunnerFn overrides rootRunnerFor in tests so ContainerFenceProxy
+	// Acquire/Rebuild can verify RunAsRootInSandbox invocation without docker.
+	rootRunnerFn func(container string) sandboxRunner
 }
 
 // NewContainerSandboxes returns a ContainerSandboxes configured by cfg.
 func NewContainerSandboxes(cfg ContainerConfig) *ContainerSandboxes {
-	return &ContainerSandboxes{cfg: cfg, live: map[string]*containerSandbox{}, building: map[string]bool{}, srcReady: map[string]bool{}, defaults: Shape{
+	return &ContainerSandboxes{cfg: cfg, live: map[string]*containerSandbox{}, building: map[string]bool{}, srcReady: map[string]bool{}, proxies: map[string]*containerProxySession{}, defaults: Shape{
 		CPUs: cfg.DefaultCPUs, MemoryMB: cfg.DefaultMemoryMB, DiskGB: cfg.DefaultDiskGB,
 		NetworkAccess: cfg.DefaultNetworkAccess,
 	}}
@@ -138,10 +173,17 @@ func (c *ContainerSandboxes) network() string {
 	return DefaultContainerNetwork
 }
 
-// IsolatesNetwork reports false: sandbox containers are kept apart from
-// each other, but none of them can be refused the internet while still
-// reaching grain's git proxy -- see Acquire.
-func (c *ContainerSandboxes) IsolatesNetwork() bool { return false }
+// IsolatesNetwork reports true under ContainerFenceProxy, where --network none
+// containers omit egress.sock for model.NetworkNone while retaining daemon
+// services over services.sock, and false under bridge-based modes.
+func (c *ContainerSandboxes) IsolatesNetwork() bool { return c.cfg.Fence == ContainerFenceProxy }
+
+func (c *ContainerSandboxes) rootRunnerFor(container string) sandboxRunner {
+	if c.rootRunnerFn != nil {
+		return c.rootRunnerFn(container)
+	}
+	return &mcp.ContainerExecRunner{Docker: c.cfg.Docker, Container: container, User: "0"}
+}
 
 // SetDefaultShape replaces the deployment-wide default the next Acquire
 // falls back to -- GranuleSandboxes.SetDefaultShape's counterpart.
@@ -220,6 +262,14 @@ func (c *ContainerSandboxes) ensureNetwork(ctx context.Context) error {
 // srcVolume, when not empty, is a grain-src volume mounted read-only
 // (grainSourceMountArgs) -- for a self-debug run's sandbox only.
 func (c *ContainerSandboxes) runArgs(name string, resolved Shape, srcVolume string) []string {
+	return c.runArgsWithProxy(name, resolved, srcVolume, nil)
+}
+
+func (c *ContainerSandboxes) runArgsWithProxy(name string, resolved Shape, srcVolume string, proxy *containerProxySession) []string {
+	network := c.network()
+	if c.cfg.Fence == ContainerFenceProxy {
+		network = "none"
+	}
 	args := []string{"run", "-d", "--name", name, "--label", "grain.sandbox=true",
 		"--cpus", strconv.Itoa(resolved.CPUs), "--memory", strconv.Itoa(resolved.MemoryMB) + "m",
 		"--memory-swap", strconv.Itoa(resolved.MemoryMB) + "m",
@@ -229,7 +279,15 @@ func (c *ContainerSandboxes) runArgs(name string, resolved Shape, srcVolume stri
 		"--oom-score-adj", "500",
 		"--cap-drop", "ALL",
 		"--security-opt", "no-new-privileges",
-		"--network", c.network()}
+		"--network", network}
+	if proxy != nil {
+		args = append(args, "-v", proxy.dir+":"+containerNetMountPath)
+		if proxy.egressEnabled {
+			for _, env := range ContainerProxyEnv(proxy.egressPort) {
+				args = append(args, "-e", env)
+			}
+		}
+	}
 	for _, capability := range c.cfg.CapAdd {
 		if capability = strings.TrimSpace(capability); capability != "" {
 			args = append(args, "--cap-add", capability)
@@ -266,13 +324,35 @@ func releaseAssetImageRef(image string) bool {
 }
 
 func (c *ContainerSandboxes) create(ctx context.Context, name string, shape Shape, srcVolume string) error {
+	resolved := shape.orDefault(DefaultShape())
 	_, _ = c.run(context.Background(), "rm", "-f", name)
-	if err := c.ensureNetwork(ctx); err != nil {
-		return err
+	var proxy *containerProxySession
+	if c.cfg.Fence == ContainerFenceProxy {
+		var err error
+		proxy, err = c.startProxySession(name, resolved.NetworkAccess != model.NetworkNone)
+		if err != nil {
+			return err
+		}
+	} else {
+		if err := c.ensureNetwork(ctx); err != nil {
+			return err
+		}
 	}
-	args := c.runArgs(name, shape.orDefault(DefaultShape()), srcVolume)
+	args := c.runArgsWithProxy(name, resolved, srcVolume, proxy)
 	if _, err := c.run(ctx, args...); err != nil {
+		if proxy != nil {
+			c.stopProxySession(name)
+		}
 		return fmt.Errorf("orchestrator: creating sandbox container %q: %w", name, err)
+	}
+	if proxy != nil {
+		// Start the container-side loopback bridge via RunAsRootInSandbox
+		// before handing the container over to any unprivileged command.
+		if err := c.startContainerBridge(ctx, name, proxy); err != nil {
+			c.removeQuietly(ctx, name)
+			return err
+		}
+		return nil
 	}
 	// Fenced before anything is run in it: a container whose chain
 	// cannot be installed is removed rather than left running unfenced
@@ -286,10 +366,12 @@ func (c *ContainerSandboxes) create(ctx context.Context, name string, shape Shap
 
 // Acquire implements Sandboxes: replace whatever container already
 // carries this run's name with a fresh one and hand back a handle that
-// removes it on Release. It refuses model.NetworkNone, since a container
-// on a docker bridge cannot be kept off the internet while still reaching
-// grain's git proxy on the host. A container create fences (fence) is not
-// handed over unless its fence is installed.
+// removes it on Release. Under bridge-based modes it refuses model.NetworkNone,
+// since a container on a docker bridge cannot be kept off the internet while
+// still reaching grain's git proxy on the host; under ContainerFenceProxy,
+// model.NetworkNone is supported by omitting egress.sock while keeping
+// services.sock. A container create fences is not handed over unless
+// its fence is installed.
 func (c *ContainerSandboxes) Acquire(ctx context.Context, sandbox string, shape Shape) (Sandbox, error) {
 	if c.CurrentImage() == "" {
 		return nil, errors.New("orchestrator: container sandbox image is required")
@@ -298,7 +380,7 @@ func (c *ContainerSandboxes) Acquire(ctx context.Context, sandbox string, shape 
 		return nil, errors.New("orchestrator: container sandbox workspace is required")
 	}
 	resolved := shape.orDefault(c.defaultShape())
-	if resolved.NetworkAccess == model.NetworkNone {
+	if resolved.NetworkAccess == model.NetworkNone && c.cfg.Fence != ContainerFenceProxy {
 		return nil, fmt.Errorf("orchestrator: sandbox %q asks for no network access, but the local container backend cannot withhold the internet while retaining access to grain's git proxy", sandbox)
 	}
 	// Only a self-debug run's sandbox gets grain's source mounted, and
@@ -393,6 +475,7 @@ func (c *ContainerSandboxes) ReapOrphans(ctx context.Context) (int, error) {
 			c.unfence(ctx, strings.TrimPrefix(strings.TrimSpace(name), "/"))
 		}
 	}
+	c.reapStaleProxyDirs()
 	return count, errors.Join(errs...)
 }
 
@@ -447,7 +530,17 @@ func (s *containerSandbox) rootRunner() sandboxRunner {
 	if s.root != nil {
 		return s.root
 	}
-	return &mcp.ContainerExecRunner{Docker: s.owner.cfg.Docker, Container: s.container, User: "0"}
+	return s.owner.rootRunnerFor(s.container)
+}
+
+// PortForwardRelayHost implements sandboxRelayHostOverrider: under
+// ContainerFenceProxy (--network none), capability portforward's GuestForwarder
+// reaches the daemon's portforward relay over the bridged container loopback.
+func (s *containerSandbox) PortForwardRelayHost() string {
+	if s.owner.cfg.Fence == ContainerFenceProxy {
+		return "127.0.0.1"
+	}
+	return ""
 }
 
 // Rebuild implements SandboxRebuilder: remove this run's container and
@@ -465,10 +558,10 @@ func (s *containerSandbox) Release(ctx context.Context) error {
 	s.owner.mu.Unlock()
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), containerCleanupTimeout)
 	defer cancel()
+	defer s.owner.unfence(cleanup, s.container)
 	if _, err := s.owner.run(cleanup, "rm", "-f", s.container); err != nil {
 		return fmt.Errorf("orchestrator: deleting sandbox container %q: %w", s.container, err)
 	}
-	s.owner.unfence(cleanup, s.container)
 	return nil
 }
 
@@ -479,6 +572,9 @@ func (s *containerSandbox) Release(ctx context.Context) error {
 // not readopted.
 func (c *ContainerSandboxes) Readopt(ctx context.Context, sandbox string) (Sandbox, error) {
 	name := ContainerNamePrefix + sandbox
+	if c.cfg.Fence == ContainerFenceProxy {
+		return nil, fmt.Errorf("orchestrator: readopting proxy-fenced sandbox container %q: per-sandbox host proxy sockets do not survive daemon restarts", name)
+	}
 	if _, err := c.run(ctx, "inspect", "--type", "container", "--format", "{{.Name}}", name); err != nil {
 		return nil, fmt.Errorf("orchestrator: readopting sandbox container %q: %w", name, err)
 	}

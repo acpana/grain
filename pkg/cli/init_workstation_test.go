@@ -77,7 +77,8 @@ func fakeWorkstation(home string, binaries []string, dockerWorks, kvm bool) (wor
 			}
 			return ""
 		},
-		KVM: func() bool { return kvm },
+		KVM:      func() bool { return kvm },
+		ProbeNFT: func(context.Context) error { return nil },
 		// No daemon runs behind the fake systemctl: answer at once
 		// rather than polling 127.0.0.1:4242 for the real wait's 90s
 		// (or reaching whatever else happens to listen there).
@@ -398,6 +399,8 @@ func TestInitWorkstationRefusesWhatTheDaemonWould(t *testing.T) {
 		"unknown backend":          {"-sandbox-backend", "vm"},
 		"container with no docker": {"-sandbox-backend", "container"},
 		"git proxy host for host":  {"-sandbox-backend", "host", "-container-git-proxy-host", "10.9.0.1"},
+		"fence for host":           {"-sandbox-backend", "host", "-container-sandbox-fence", "off"},
+		"unknown container fence":  {"-sandbox-backend", "container", "-container-git-proxy-host", "10.9.0.1", "-container-sandbox-fence", "invalid"},
 	} {
 		env, _ := fakeWorkstation(t.TempDir(), nil, false, false)
 		var out bytes.Buffer
@@ -440,5 +443,180 @@ func TestInitWorkstationGivesContainerSandboxesAGitProxyHost(t *testing.T) {
 		if created != c.wantCreate {
 			t.Errorf("%s: created the sandbox network = %v, want %v; ran %s", name, created, c.wantCreate, strings.Join(*ran, "; "))
 		}
+	}
+}
+
+func TestInitWorkstationWarnsWhenContainerNFTProbeFails(t *testing.T) {
+	t.Run("default nft path when nft is missing", func(t *testing.T) {
+		home := t.TempDir()
+		env, _ := fakeWorkstation(home, []string{"docker", "claude"}, true, false)
+		probed := false
+		env.ProbeNFT = func(context.Context) error {
+			probed = true
+			return errors.New("nft binary not found")
+		}
+		var out bytes.Buffer
+		err := runInitWorkstation(context.Background(),
+			[]string{"-non-interactive", "-install-service=false", "-sandbox-backend", "container", "-model-backend", "claude"},
+			strings.NewReader(""), &out, env)
+		if err != nil {
+			t.Fatalf("%v\n%s", err, out.String())
+		}
+		if !probed {
+			t.Fatal("ProbeNFT was not called for container backend")
+		}
+		got := out.String()
+		for _, want := range []string{
+			"UNFENCED",
+			"external capability grants",
+			"gcp",
+			"host-script",
+			"environment",
+			"sudo apt-get install -y nftables",
+			`printf '%s ALL=(root) NOPASSWD: /usr/sbin/nft\n' "$USER" | sudo tee /etc/sudoers.d/grain-workstation-nft >/dev/null`,
+			"sudo chmod 0440 /etc/sudoers.d/grain-workstation-nft",
+			"systemctl --user restart grain",
+			"-container-sandbox-fence=proxy",
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("init output missing %q:\n%s", want, got)
+			}
+		}
+	})
+
+	t.Run("detected nft path used in sudoers command", func(t *testing.T) {
+		home := t.TempDir()
+		env, _ := fakeWorkstation(home, []string{"docker", "claude", "nft"}, true, false)
+		env.NFTPath = func() string { return "/sbin/nft" }
+		env.ProbeNFT = func(context.Context) error {
+			return errors.New("sudo: a password is required")
+		}
+		var out bytes.Buffer
+		err := runInitWorkstation(context.Background(),
+			[]string{"-non-interactive", "-install-service=false", "-sandbox-backend", "container", "-model-backend", "claude"},
+			strings.NewReader(""), &out, env)
+		if err != nil {
+			t.Fatalf("%v\n%s", err, out.String())
+		}
+		want := `printf '%s ALL=(root) NOPASSWD: /sbin/nft\n' "$USER" | sudo tee /etc/sudoers.d/grain-workstation-nft >/dev/null`
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("init output did not use detected /sbin/nft path (%q):\n%s", want, out.String())
+		}
+	})
+}
+
+func TestInitWorkstationSilentOnContainerFenceWhenNFTProbeSucceeds(t *testing.T) {
+	home := t.TempDir()
+	env, _ := fakeWorkstation(home, []string{"docker", "claude"}, true, false)
+	probed := false
+	env.ProbeNFT = func(context.Context) error {
+		probed = true
+		return nil
+	}
+	var out bytes.Buffer
+	err := runInitWorkstation(context.Background(),
+		[]string{"-non-interactive", "-install-service=false", "-sandbox-backend", "container", "-model-backend", "claude"},
+		strings.NewReader(""), &out, env)
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out.String())
+	}
+	if !probed {
+		t.Fatal("ProbeNFT was not called for container backend")
+	}
+	got := out.String()
+	for _, unwanted := range []string{"UNFENCED", "/etc/sudoers.d/grain-workstation-nft"} {
+		if strings.Contains(got, unwanted) {
+			t.Errorf("init output unexpectedly contained %q when nft probe succeeded:\n%s", unwanted, got)
+		}
+	}
+}
+
+func TestInitWorkstationSkipsNFTProbeForNonContainerBackends(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		binaries []string
+		docker   bool
+		kvm      bool
+		backend  string
+	}{
+		{"granule", []string{"docker", "granule", "claude"}, true, true, "granule"},
+		{"host", []string{"claude"}, false, false, "host"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			env, _ := fakeWorkstation(home, tc.binaries, tc.docker, tc.kvm)
+			env.ProbeNFT = func(context.Context) error {
+				t.Errorf("ProbeNFT was called for %s backend", tc.backend)
+				return errors.New("should not be probed")
+			}
+			var out bytes.Buffer
+			err := runInitWorkstation(context.Background(),
+				[]string{"-non-interactive", "-install-service=false", "-sandbox-backend", tc.backend, "-model-backend", "claude"},
+				strings.NewReader(""), &out, env)
+			if err != nil {
+				t.Fatalf("%v\n%s", err, out.String())
+			}
+		})
+	}
+}
+
+func TestInitWorkstationContainerFenceOffWarnsWithoutProbingNFT(t *testing.T) {
+	home := t.TempDir()
+	env, _ := fakeWorkstation(home, []string{"docker", "claude"}, true, false)
+	env.ProbeNFT = func(context.Context) error {
+		t.Error("ProbeNFT should not be called when -container-sandbox-fence=off")
+		return nil
+	}
+	var out bytes.Buffer
+	err := runInitWorkstation(context.Background(),
+		[]string{"-non-interactive", "-install-service=false", "-sandbox-backend", "container", "-container-sandbox-fence", "off", "-model-backend", "claude"},
+		strings.NewReader(""), &out, env)
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), "UNFENCED") || !strings.Contains(out.String(), "/etc/sudoers.d/grain-workstation-nft") {
+		t.Errorf("init output did not warn when -container-sandbox-fence=off:\n%s", out.String())
+	}
+	launcher, err := os.ReadFile(filepath.Join(home, ".grain", "daemon.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(launcher), "'-container-sandbox-fence' 'off'") {
+		t.Errorf("daemon.sh did not record -container-sandbox-fence off:\n%s", launcher)
+	}
+}
+
+func TestInitWorkstationContainerFenceProxySkipsNFTAndBridge(t *testing.T) {
+	home := t.TempDir()
+	env, _ := fakeWorkstation(home, []string{"docker", "claude"}, true, false)
+	env.ProbeNFT = func(context.Context) error {
+		t.Error("ProbeNFT should not be called when -container-sandbox-fence=proxy")
+		return errors.New("should not probe nft")
+	}
+	env.Output = func(_ context.Context, name string, args ...string) (string, error) {
+		if name == "docker" && len(args) > 0 && args[0] == "network" {
+			t.Errorf("docker network should not be queried in proxy fence mode: %v", args)
+		}
+		return "", nil
+	}
+	var out bytes.Buffer
+	err := runInitWorkstation(context.Background(),
+		[]string{"-non-interactive", "-install-service=false", "-sandbox-backend", "container", "-container-sandbox-fence", "proxy", "-model-backend", "claude"},
+		strings.NewReader(""), &out, env)
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out.String())
+	}
+	if strings.Contains(out.String(), "UNFENCED") {
+		t.Errorf("init output warned UNFENCED for -container-sandbox-fence=proxy:\n%s", out.String())
+	}
+	launcher, err := os.ReadFile(filepath.Join(home, ".grain", "daemon.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(launcher), "'-container-sandbox-fence' 'proxy'") {
+		t.Errorf("daemon.sh did not record -container-sandbox-fence proxy:\n%s", launcher)
+	}
+	if strings.Contains(string(launcher), "-container-git-proxy-host") {
+		t.Errorf("daemon.sh unexpectedly included -container-git-proxy-host in proxy fence mode:\n%s", launcher)
 	}
 }

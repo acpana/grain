@@ -290,6 +290,131 @@ func TestSetupScriptRunsInTheRootWithACleanEnvironment(t *testing.T) {
 	}
 }
 
+func TestSetupScriptPreservesPathAndForwardsProxyEnv(t *testing.T) {
+	if _, err := exec.LookPath("timeout"); err != nil {
+		t.Skip("no timeout(1)")
+	}
+	dir := t.TempDir()
+	root := filepath.Join(dir, "root")
+	script := filepath.Join(dir, "setup")
+	writeExecutableStub(t, script, "#!/bin/sh\nenv\n")
+
+	parseEnv := func(out []byte) map[string]string {
+		got := map[string]string{}
+		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+			if line == "" {
+				continue
+			}
+			k, v, ok := strings.Cut(line, "=")
+			if ok {
+				got[k] = v
+			}
+		}
+		return got
+	}
+
+	// 1. Custom PATH and all six standard proxy vars are preserved while
+	// arbitrary host/grain secrets (e.g. GRAIN_TOKEN, CLOUDSDK_PROXY_*) stay stripped.
+	customPath := "/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+	cmd := exec.Command("/bin/sh", "-c", setupScript, "sh", script, "30", root, "65536")
+	cmd.Env = []string{
+		"PATH=" + customPath,
+		"HTTP_PROXY=http://127.0.0.1:3128",
+		"HTTPS_PROXY=http://127.0.0.1:3128",
+		"http_proxy=http://127.0.0.1:3128",
+		"https_proxy=http://127.0.0.1:3128",
+		"NO_PROXY=127.0.0.1,localhost",
+		"no_proxy=127.0.0.1,localhost",
+		"GRAIN_TOKEN=leaked-token",
+		"CLOUDSDK_PROXY_TYPE=http",
+		"AWS_SECRET_ACCESS_KEY=leaked-secret",
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("setupScript with custom PATH + proxy env failed: %v: %s", err, out)
+	}
+	got := parseEnv(out)
+	wantPresent := map[string]string{
+		"HOME":        "/home/debian",
+		"USER":        "debian",
+		"LOGNAME":     "debian",
+		"PATH":        customPath,
+		"HTTP_PROXY":  "http://127.0.0.1:3128",
+		"HTTPS_PROXY": "http://127.0.0.1:3128",
+		"http_proxy":  "http://127.0.0.1:3128",
+		"https_proxy": "http://127.0.0.1:3128",
+		"NO_PROXY":    "127.0.0.1,localhost",
+		"no_proxy":    "127.0.0.1,localhost",
+	}
+	for k, want := range wantPresent {
+		if got[k] != want {
+			t.Errorf("env[%q] = %q, want %q (all env: %v)", k, got[k], want, got)
+		}
+	}
+	for _, stripped := range []string{"GRAIN_TOKEN", "CLOUDSDK_PROXY_TYPE", "AWS_SECRET_ACCESS_KEY"} {
+		if _, ok := got[stripped]; ok {
+			t.Errorf("secret/non-proxy env %q leaked into setup environment: %v", stripped, got)
+		}
+	}
+
+	// 2. When PATH is empty (or unset on shells like dash that do not inject a
+	// built-in default PATH), fallback to standard POSIX PATH; empty or unset
+	// proxy vars are NOT forwarded into the child environment.
+	const posixFallback = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+	probeUnset := exec.Command("/bin/sh", "-c", `printf '%s' "${PATH:-}"`)
+	probeUnset.Env = []string{"GRAIN_TOKEN=leaked"}
+	probeOut, err := probeUnset.Output()
+	if err != nil {
+		t.Fatalf("probing /bin/sh unset PATH behavior: %v", err)
+	}
+	wantUnsetPath := posixFallback
+	if s := string(probeOut); s != "" {
+		// Shells such as bash-as-/bin/sh populate a compiled-in default PATH
+		// before executing -c when PATH is absent from envp.
+		wantUnsetPath = s
+	}
+	for name, tc := range map[string]struct {
+		env      []string
+		wantPath string
+	}{
+		"unset PATH and proxy vars": {
+			env:      []string{"GRAIN_TOKEN=leaked"},
+			wantPath: wantUnsetPath,
+		},
+		"empty PATH and proxy vars": {
+			env: []string{
+				"PATH=",
+				"HTTP_PROXY=",
+				"HTTPS_PROXY=",
+				"http_proxy=",
+				"https_proxy=",
+				"NO_PROXY=",
+				"no_proxy=",
+				"GRAIN_TOKEN=leaked",
+			},
+			wantPath: posixFallback,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cmd := exec.Command("/bin/sh", "-c", setupScript, "sh", script, "30", root, "65536")
+			cmd.Env = tc.env
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("setupScript (%s) failed: %v: %s", name, err, out)
+			}
+			got := parseEnv(out)
+			if got["PATH"] != tc.wantPath {
+				t.Errorf("PATH = %q, want %q", got["PATH"], tc.wantPath)
+			}
+			for _, omitted := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "NO_PROXY", "no_proxy", "GRAIN_TOKEN"} {
+				if v, ok := got[omitted]; ok {
+					t.Errorf("env %q unexpectedly exported as %q", omitted, v)
+				}
+			}
+		})
+	}
+}
+
 // channelSandbox is a commandSandbox whose capability ports run over a
 // dial-out access channel (k8sGranuleSandbox in dialout mode).
 type channelSandbox struct {
