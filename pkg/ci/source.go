@@ -133,25 +133,66 @@ func (f SourceFunc) Workflows(ctx context.Context, repo, ref string) ([]Workflow
 // workflowDefinitionError marks a deterministic error in workflow text. A
 // Service records one as a failed run tied to the requested commit; errors
 // without this marker are source-access failures and remain retryable.
-type workflowDefinitionError struct{ err error }
+// path records the workflow file the error came from when known so Layered
+// can distinguish `.github/workflows/` fallback errors from native
+// `.grain/workflows/` errors.
+type workflowDefinitionError struct {
+	path string
+	err  error
+}
 
 func (e *workflowDefinitionError) Error() string { return e.err.Error() }
 func (e *workflowDefinitionError) Unwrap() error { return e.err }
 
 func markWorkflowDefinitionError(err error) error {
+	return markWorkflowDefinitionErrorAt("", err)
+}
+
+func markWorkflowDefinitionErrorAt(filePath string, err error) error {
 	if err == nil {
 		return nil
 	}
+	clean := ""
+	if filePath != "" {
+		clean = path.Clean(filePath)
+	}
 	var marked *workflowDefinitionError
 	if errors.As(err, &marked) {
+		if marked.path == "" && clean != "" {
+			return &workflowDefinitionError{path: clean, err: err}
+		}
 		return err
 	}
-	return &workflowDefinitionError{err: err}
+	return &workflowDefinitionError{path: clean, err: err}
 }
 
 func isWorkflowDefinitionError(err error) bool {
 	var marked *workflowDefinitionError
 	return errors.As(err, &marked)
+}
+
+func isNativeWorkflowPath(filePath string) bool {
+	return strings.HasPrefix(path.Clean(filePath), WorkflowDir+"/")
+}
+
+func isGitHubWorkflowPath(filePath string) bool {
+	return strings.HasPrefix(path.Clean(filePath), GitHubWorkflowDir+"/")
+}
+
+func isNativeWorkflowDefinitionError(err error) bool {
+	var marked *workflowDefinitionError
+	if !errors.As(err, &marked) {
+		return false
+	}
+	return isNativeWorkflowPath(marked.path)
+}
+
+func isGitHubWorkflowDefinitionError(err error) bool {
+	var marked *workflowDefinitionError
+	if !errors.As(err, &marked) {
+		return false
+	}
+	return isGitHubWorkflowPath(marked.path)
 }
 
 // FSSource reads workflows out of a checkout that is already on this
@@ -403,6 +444,13 @@ func ParseDeclared(declared []DeclaredWorkflow) ([]Workflow, error) {
 // so pairing a source that reads a real branch with one that has no
 // notion of a commit reports the branch's.
 //
+// LoadDir's precedence rule also carries across layers: once any layer
+// declares a native `.grain/workflows/` file (valid or broken), any fallback
+// `.github/workflows/` workflows and `.github/workflows/` parse errors from
+// earlier layers are discarded. Errors from `.grain/workflows/` files are
+// always kept, and when no layer declares a `.grain/workflows/` file the
+// `.github/workflows/` entries and errors compose unchanged.
+//
 // A source that fails fails the whole composition rather than being
 // skipped. Half a repository's workflows is a green run that tested
 // less than somebody thinks it did, and a missing directory is already
@@ -425,29 +473,61 @@ func (l Layered) Workflows(ctx context.Context, repo, ref string) ([]Workflow, s
 // key that describes a tree nobody ran.
 func (l Layered) WorkflowsAndTree(ctx context.Context, repo, ref string) ([]Workflow, string, *Tree, error) {
 	var (
-		order    []string
-		byPath   = map[string]Workflow{}
-		commit   string
-		tree     *Tree
-		firstErr error
+		order     []string
+		byPath    = map[string]Workflow{}
+		commit    string
+		tree      *Tree
+		firstErr  error
+		githubErr error
+		hasNative bool
 	)
 	for _, source := range l {
 		if source == nil {
 			continue
 		}
 		workflows, c, t, err := workflowsAndTree(ctx, source, repo, ref)
-		if err != nil {
-			if !isWorkflowDefinitionError(err) {
-				return nil, "", nil, err
-			}
-			if firstErr == nil {
-				firstErr = err
-			}
+		if err != nil && !isWorkflowDefinitionError(err) {
+			return nil, "", nil, err
 		}
 		if commit == "" && c != "" {
 			commit, tree = c, t
 		}
+
+		sourceHasNative := isNativeWorkflowDefinitionError(err)
 		for _, w := range workflows {
+			if isNativeWorkflowPath(w.Path) {
+				sourceHasNative = true
+				break
+			}
+		}
+		if sourceHasNative && !hasNative {
+			hasNative = true
+			githubErr = nil
+			kept := order[:0]
+			for _, p := range order {
+				if isGitHubWorkflowPath(p) {
+					delete(byPath, p)
+					continue
+				}
+				kept = append(kept, p)
+			}
+			order = kept
+		}
+
+		if err != nil {
+			if isGitHubWorkflowDefinitionError(err) {
+				if !hasNative && githubErr == nil {
+					githubErr = err
+				}
+			} else if firstErr == nil {
+				firstErr = err
+			}
+		}
+
+		for _, w := range workflows {
+			if hasNative && isGitHubWorkflowPath(w.Path) {
+				continue
+			}
 			if _, seen := byPath[w.Path]; !seen {
 				order = append(order, w.Path)
 			}
@@ -459,6 +539,9 @@ func (l Layered) WorkflowsAndTree(ctx context.Context, repo, ref string) ([]Work
 	var out []Workflow
 	for _, p := range order {
 		out = append(out, byPath[p])
+	}
+	if firstErr == nil {
+		firstErr = githubErr
 	}
 	return out, commit, tree, firstErr
 }
@@ -479,10 +562,10 @@ func (l Layered) OnBranch(ctx context.Context, repo, ref, commit string) (bool, 
 func parseForSource(filePath string, data []byte) (Workflow, error) {
 	w, err := Parse(filePath, data)
 	if err != nil && w.Path != "" {
-		w = w.WithPlanningError(markWorkflowDefinitionError(err))
+		w = w.WithPlanningError(markWorkflowDefinitionErrorAt(filePath, err))
 		return w, nil
 	}
-	return w, markWorkflowDefinitionError(err)
+	return w, markWorkflowDefinitionErrorAt(filePath, err)
 }
 
 // isWorkflowFile accepts both YAML extensions and ignores other files.

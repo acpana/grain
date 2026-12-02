@@ -1939,6 +1939,13 @@ type CiWorkflowSource struct {
 	// TeamCredential resolves a token for a repository directly (e.g. in tests
 	// or via a custom resolver callback).
 	TeamCredential func(ctx context.Context, repo model.RepoRef) (string, error)
+
+	// NativeOnly, when non-nil and returning true for a repository, reads only
+	// `.grain/workflows` (ci.LoadNativeDir) and never falls back to
+	// `.github/workflows`. Repositories configured with ci_mode: github own
+	// `.github/workflows` for GitHub Actions, so on-demand or scheduled Grain
+	// CI runs against them must not fail trying to parse GitHub-only workflows.
+	NativeOnly func(ctx context.Context, repo model.RepoRef) bool
 }
 
 // ciCloneTimeout bounds the read. A workflow directory is small but the
@@ -2003,9 +2010,12 @@ func (s CiWorkflowSource) workflowsAndTree(ctx context.Context, repo, ref string
 	if err != nil {
 		return nil, "", nil, fmt.Errorf("resolving %s at %s: %w", r, ciRefDescription(ref), err)
 	}
-	workflows, _, err := ci.LoadDir(os.DirFS(clone))
-	if err != nil {
-		return workflows, strings.TrimSpace(commit), nil, err
+	var workflows []ci.Workflow
+	var loadErr error
+	if s.NativeOnly != nil && s.NativeOnly(ctx, r) {
+		workflows, loadErr = ci.LoadNativeDir(os.DirFS(clone))
+	} else {
+		workflows, _, loadErr = ci.LoadDir(os.DirFS(clone))
 	}
 	tree, err := ciTree(ctx, clone)
 	if err != nil {
@@ -2020,7 +2030,7 @@ func (s CiWorkflowSource) workflowsAndTree(ctx context.Context, repo, ref string
 			r, ciRefDescription(ref), err)
 		tree = nil
 	}
-	return workflows, strings.TrimSpace(commit), tree, nil
+	return workflows, strings.TrimSpace(commit), tree, loadErr
 }
 
 // ciMkdirTemp is os.MkdirTemp made absolute. Every clone here runs git
@@ -3578,13 +3588,39 @@ func BuildGritBackendRunner(ctx context.Context, cfg Config, retention func() ci
 	return runner
 }
 
+// ciRepoNativeOnly reports whether a repository is configured with
+// ci_mode: github, where `.github/workflows` belongs strictly to GitHub
+// Actions and Grain CI should read only native `.grain/workflows` files.
+func ciRepoNativeOnly(store *model.Store) func(context.Context, model.RepoRef) bool {
+	if store == nil {
+		return nil
+	}
+	return func(ctx context.Context, repo model.RepoRef) bool {
+		if rc, err := store.GetRepoConfig(ctx, repo); err == nil && rc != nil {
+			return rc.CIMode == model.CIModeGitHub
+		}
+		configs, err := store.ListRepoConfigs(ctx)
+		if err != nil {
+			return false
+		}
+		for _, cfg := range configs {
+			if cfg.Repo.Same(repo) {
+				return cfg.CIMode == model.CIModeGitHub
+			}
+		}
+		return false
+	}
+}
+
 // ciWorkflowReadSource shares the engine's ordinary scoped definition reader
 // with observation-only diagnostics. Reading definitions never starts a run.
 func ciWorkflowReadSource(cfg Config, store *model.Store, credentials *gitproxy.CredentialSet, forbidden *gitproxy.ForbiddenSet) ci.Source {
 	var teamGitCredential func(context.Context, string, string, string) (string, error)
 	var teamGitCredentialOn func(context.Context, string, string, string, string) (string, error)
+	var nativeOnly func(context.Context, model.RepoRef) bool
 	if store != nil {
 		teamGitCredential, teamGitCredentialOn = TeamGitCredentialLookups(store)
+		nativeOnly = ciRepoNativeOnly(store)
 	}
-	return ci.Layered{CiWorkflowSource{ConfigRepoDir: StateRepoDir(cfg.DataDir), Credentials: credentials, GitHubHost: cfg.GithubHost, InsecureHTTP: cfg.GithubInsecureHTTP, Forbidden: forbidden, TempDir: filepath.Join(cfg.DataDir, "state"), TeamGitCredential: teamGitCredential, TeamGitCredentialOn: teamGitCredentialOn}, ConfigRepoCISource{}, ciDeclaredSource(store)}
+	return ci.Layered{CiWorkflowSource{ConfigRepoDir: StateRepoDir(cfg.DataDir), Credentials: credentials, GitHubHost: cfg.GithubHost, InsecureHTTP: cfg.GithubInsecureHTTP, Forbidden: forbidden, TempDir: filepath.Join(cfg.DataDir, "state"), TeamGitCredential: teamGitCredential, TeamGitCredentialOn: teamGitCredentialOn, NativeOnly: nativeOnly}, ConfigRepoCISource{}, ciDeclaredSource(store)}
 }
